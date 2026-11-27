@@ -78,9 +78,6 @@ def cmd_run(a):
     sys.path.insert(0, str(ROOT))
     from reax14_engine import Reax14Engine
     import torch
-    rows = load_rows([a.rows])
-    if a.limit:
-        rows = rows[: a.limit]
     t0 = time.perf_counter()
     eng = Reax14Engine(config=a.config, model=a.model, **({"warmup_rows": a.warmup_rows} if a.warmup_rows else {}))
     load_s = time.perf_counter() - t0
@@ -89,12 +86,25 @@ def cmd_run(a):
                                      "peak_allocated_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)}}), flush=True)
     eng.warmup()
     torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    out = Path(a.out)
+    try:
+        for rows_path, output in [(a.rows, a.out), *a.additional_run]:
+            run_rows(eng, a.config, load_s, rows_path, output, a.limit)
+    finally:
+        eng.close()
+
+
+def run_rows(eng, config, load_s, rows_path, output, limit=None):
+    import torch
+    from reax14_engine import Unsupported
+
+    rows = load_rows([rows_path])
+    if limit:
+        rows = rows[:limit]
+    out = Path(output)
     out.parent.mkdir(parents=True, exist_ok=True)
-    ms_ok = []
-    run_peak = 0
-    with out.open("w") as f:
+    ms_ok, ms_all = [], []
+    run_peak_allocated = run_peak_reserved = 0
+    with out.open("w", buffering=1) as f:
         for r in rows:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -103,13 +113,17 @@ def cmd_run(a):
             try:
                 resp, prov = eng(r["state"], r["questions"])
                 answers = {k: probs_of(v) for k, v in resp["answers"].items()}
-            except ValueError as exc:                 # kit Unsupported is a ValueError
+            except Unsupported as exc:
                 status = "unsupported:" + str(exc)[:120]
             torch.cuda.synchronize()
             ms = 1000.0 * (time.perf_counter() - t)
+            ms_all.append(ms)
             if status == "ok":
                 ms_ok.append(ms)
-            run_peak = max(run_peak, torch.cuda.max_memory_allocated())
+            allocated = torch.cuda.max_memory_allocated()
+            reserved = torch.cuda.max_memory_reserved()
+            run_peak_allocated = max(run_peak_allocated, allocated)
+            run_peak_reserved = max(run_peak_reserved, reserved)
             parts_ms, part_p, tokens = {}, {}, {}
             if isinstance(prov, dict):
                 parts_ms = prov.get("timings_ms") or {}
@@ -117,16 +131,17 @@ def cmd_run(a):
                 tokens = {n: v.get("tokens") for n, v in (prov.get("parts") or {}).items() if isinstance(v, dict)}
             f.write(json.dumps({"id": row_id(r), "ms": ms, "status": status, "answers": answers, "parts_ms": parts_ms,
                                 "part_probabilities": part_p, "tokens": tokens, "n_questions": len(r["questions"]),
-                                "peak_alloc_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)},
+                                "peak_alloc_gib": round(allocated / 2**30, 2),
+                                "peak_reserved_gib": round(reserved / 2**30, 2)},
                                default=float) + "\n")
-    summary = {"config": a.config, "config_sha256": hashlib.sha256(Path(a.config).read_bytes()).hexdigest(),
-               "rows": a.rows, "rows_sha256": hashlib.sha256(Path(a.rows).read_bytes()).hexdigest(), "n_rows": len(rows),
-               "load_s": round(load_s, 1), "stats": stats(ms_ok), "peak_allocated_bytes": max(run_peak, torch.cuda.max_memory_allocated()),
-               "peak_reserved_bytes": torch.cuda.max_memory_reserved(), "gpu": torch.cuda.get_device_name(0),
+    summary = {"config": config, "config_sha256": hashlib.sha256(Path(config).read_bytes()).hexdigest(),
+               "rows": rows_path, "rows_sha256": hashlib.sha256(Path(rows_path).read_bytes()).hexdigest(), "n_rows": len(rows),
+               "load_s": round(load_s, 1), "stats": stats(ms_ok), "stats_all_attempts": stats(ms_all),
+               "peak_allocated_bytes": run_peak_allocated, "peak_reserved_bytes": run_peak_reserved,
+               "gpu": torch.cuda.get_device_name(0),
                "torch": torch.__version__, "parts": eng.provenance.get("parts")}
     Path(str(out) + ".summary.json").write_text(json.dumps(summary, indent=1, default=str))
     print(json.dumps({k: summary[k] for k in ("config", "n_rows", "load_s", "stats", "peak_allocated_bytes", "peak_reserved_bytes")}, indent=1))
-    eng.close()
 
 
 # ------------------------------------------------------------------------------------------------ compare
@@ -227,6 +242,8 @@ def main(argv=None):
     r.add_argument("--model", default=None)
     r.add_argument("--rows", required=True)
     r.add_argument("--out", required=True)
+    r.add_argument("--additional-run", nargs=2, action="append", default=[], metavar=("ROWS", "OUT"),
+                   help="Measure another row list after the primary run, reusing the warmed engine")
     r.add_argument("--warmup-rows", default=None)
     r.add_argument("--limit", type=int, default=0)
     c = sub.add_parser("compare")
