@@ -142,10 +142,24 @@ class KarpoGemmaBackend:
         return Encoded(payload=parts, n_tokens=sum(p.length for p in parts), n_options=0,
                        aux={k: q["type"] for k, q in questions.items()})
 
-    def plan_signature(self) -> tuple:
-        """Tokenization/layout identity for safe PartPlan sharing across karpo-family stages."""
-        return (self.family, self.max_input_tokens, tuple(self.layout.prefix), tuple(self.layout.tail),
-                tuple(self.layout.labels), tuple(self.layout.specials))
+    def plan_signature(self) -> tuple | None:
+        """Exact tokenization/layout identity for safe PartPlan sharing across karpo-family stages.
+        Hashes the effective tokenizer files in self.dir plus every layout piece; returns None if files are absent."""
+        import hashlib
+        tok_files = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+                     "special_tokens_map.json", "added_tokens.json", "chat_template.jinja")
+        digests = []
+        for fn in tok_files:
+            p = self.dir / fn
+            if p.is_file():
+                digests.append((fn, hashlib.sha256(p.read_bytes()).hexdigest()))
+        if not digests:
+            return None
+        lay = self.layout
+        return (self.family, self.max_input_tokens, tuple(digests),
+                tuple(lay.prefix), tuple(lay.tail), tuple(lay.header), tuple(lay.item),
+                tuple(lay.newline), tuple(lay.context), tuple(lay.question), tuple(lay.options),
+                tuple(lay.open), tuple(lay.close), tuple(lay.labels), tuple(lay.specials))
 
     def slice_request_plan(self, prev_rplan: RequestPlan, sub_questions: dict) -> RequestPlan:
         """Zero-tokenization subset plan sliced from an earlier full karpo-family RequestPlan (preserves header & segments)."""

@@ -185,6 +185,8 @@ def silu_mul_nvfp4_static(gu: torch.Tensor, g: torch.Tensor):
 
 def gelu_mul_nvfp4_static(gate: torch.Tensor, up: torch.Tensor, g: torch.Tensor):
     """gate, up [..., I] bf16 -> NVFP4 (packed, scales, g) of gelu_pytorch_tanh(gate) * up in one fused kernel."""
+    if gate.shape != up.shape or gate.dtype != torch.bfloat16 or up.dtype != torch.bfloat16 or gate.device != up.device:
+        raise ValueError(f"gelu_mul_nvfp4_static expects matching bf16 tensors on same device: {gate.shape}/{gate.dtype} vs {up.shape}/{up.dtype}")
     g2 = gate.reshape(-1, gate.shape[-1])
     u2 = up.reshape(-1, up.shape[-1])
     if not g2.is_contiguous():
