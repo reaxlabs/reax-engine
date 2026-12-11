@@ -36,6 +36,7 @@ Options (all from config, defaults off):
 """
 from __future__ import annotations
 
+import inspect
 import math
 import time
 from contextlib import nullcontext
@@ -146,16 +147,28 @@ class _PerQuestionPlan:
         return dict(zip(self.keys, results))
 
 
-def plan_part(part: Part, state, questions: dict) -> PartPlan:
+def _accepts_header_questions(hook) -> bool:
+    try:
+        return "header_questions" in inspect.signature(hook).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def plan_part(part: Part, state, questions: dict, header_questions: dict | None = None) -> PartPlan:
     """CPU only. Raises ValueError when the part declares the request unsupported (bad or too long input)."""
     be = part.backend
-    variants = [questions]
+    variants = [(questions, header_questions)]
     if part.tta and has_reversible(questions):
-        variants.append(reverse_choices(questions))
+        variants.append((reverse_choices(questions), reverse_choices(header_questions) if header_questions is not None else None))
     plans = []
-    for qs in variants:
-        hook = getattr(be, "encode_request", None)
-        plan = hook(state, qs) if callable(hook) else _PerQuestionPlan(be, state, qs)
+    hook = getattr(be, "encode_request", None)
+    use_hook = callable(hook)
+    pass_hdr = use_hook and header_questions is not None and _accepts_header_questions(hook)
+    for qs, hdr in variants:
+        if use_hook:
+            plan = hook(state, qs, header_questions=hdr) if pass_hdr else hook(state, qs)
+        else:
+            plan = _PerQuestionPlan(be, state, qs)
         if not plan.items:
             raise RuntimeError(f"part {part.name}: encode_request returned no items")
         plans.append((qs, plan))
@@ -351,6 +364,12 @@ def _parse_gate(gate: dict | None, names: list) -> dict:
     per_field = g.get("per_field", False)
     if not isinstance(per_field, bool):
         raise ConfigError("gate.per_field must be a boolean")
+    preserve_header = g.get("preserve_header", per_field)
+    if not isinstance(preserve_header, bool):
+        raise ConfigError("gate.preserve_header must be a boolean")
+    share_plan = g.get("share_plan", True)
+    if not isinstance(share_plan, bool):
+        raise ConfigError("gate.share_plan must be a boolean")
     has_stages = "stages" in g and g["stages"] is not None
     default_metric = "margin" if (per_field or has_stages) else "max"
     metric = g.get("uncertainty", default_metric)
@@ -382,7 +401,8 @@ def _parse_gate(gate: dict | None, names: list) -> dict:
             stages.append(([pname], tau))
         if seen != name_set:
             raise ConfigError(f"gate.stages must name every configured part once: {sorted(seen)} vs {sorted(name_set)}")
-        return {"enabled": True, "per_field": per_field, "uncertainty": metric, "stages": stages, "legacy": False}
+        return {"enabled": True, "per_field": per_field, "preserve_header": preserve_header, "share_plan": share_plan,
+                "uncertainty": metric, "stages": stages, "legacy": False}
     base = g.get("base")
     if base not in name_set:
         raise ConfigError("gate.base must name a part")
@@ -391,7 +411,8 @@ def _parse_gate(gate: dict | None, names: list) -> dict:
         raise ConfigError("gate.tau must be a number")
     rest = [n for n in names if n != base]
     stages = [([base], float(tau))] + ([(rest, None)] if rest else [])
-    return {"enabled": True, "per_field": per_field, "uncertainty": metric, "stages": stages,
+    return {"enabled": True, "per_field": per_field, "preserve_header": preserve_header, "share_plan": share_plan,
+            "uncertainty": metric, "stages": stages,
             "base": base, "tau": float(tau), "legacy": not per_field and "uncertainty" not in g}
 
 
@@ -484,9 +505,12 @@ class Ensemble:
         return {"model": self.model_name, "answers": answers}, prov
 
     def _call_gated(self, state, questions: dict, t0: float, prov: dict):
-        """Staged cascade with lazy secondary planning and optional per-field selective escalation."""
+        """Staged cascade with lazy secondary planning, optional per-field selective escalation, full-header parity,
+        and zero-tokenization PartPlan sharing across identical-tokenizer stages."""
         g = self._gate
         per_field = g["per_field"]
+        preserve_header = g.get("preserve_header", per_field)
+        share_plan = g.get("share_plan", True)
         metric = g["uncertainty"]
         stages = g["stages"]
         active_qids = list(questions)
@@ -496,12 +520,33 @@ class Ensemble:
         encode_s = 0.0
         stage_log = []
         any_unsupported = False
+        full_plans_by_sig = {}   # plan_signature() -> PartPlan (pack == "serve", not tta, full questions)
 
-        def _plan_for(p, qs):
+        def _sig(p):
+            fn = getattr(p.backend, "plan_signature", None)
+            if not callable(fn) or p.tta or p.pack != "serve":
+                return None
+            return fn()
+
+        def _plan_for(p, qs, hdr_qs):
+            sig = _sig(p) if share_plan else None
+            if sig is not None and sig in full_plans_by_sig:
+                prev = full_plans_by_sig[sig]
+                if len(qs) == len(questions):
+                    return prev, "full"
+                if hdr_qs is not None:
+                    slicer = getattr(p.backend, "slice_request_plan", None)
+                    if callable(slicer):
+                        try:
+                            rplan = slicer(prev.variants[0][1], qs)
+                            ntok = sum(int(e.n_tokens) for e in rplan.items)
+                            return PartPlan([(qs, rplan)], ntok, None, False), "sliced"
+                        except (ValueError, KeyError):
+                            pass
             try:
-                return plan_part(p, state, qs)
+                return plan_part(p, state, qs, header_questions=hdr_qs), None
             except ValueError as exc:
-                return exc
+                return exc, None
 
         for stage_names, tau_next in stages:
             stage_parts = [self.by_name[n] for n in stage_names]
@@ -509,22 +554,31 @@ class Ensemble:
                 for p in stage_parts:
                     prov["parts"][p.name] = {"status": "skipped_by_gate"}
                 continue
-            sub_qs = questions if len(active_qids) == len(questions) else {qid: questions[qid] for qid in active_qids}
+            is_subset = len(active_qids) < len(questions)
+            sub_qs = {qid: questions[qid] for qid in active_qids} if is_subset else questions
+            hdr_qs = questions if (is_subset and preserve_header) else None
             tp0 = time.perf_counter()
             if self.plan_threads and len(stage_parts) > 1:
-                results = list(self._plan_pool().map(lambda p: _plan_for(p, sub_qs), stage_parts))
+                results = list(self._plan_pool().map(lambda p: _plan_for(p, sub_qs, hdr_qs), stage_parts))
             else:
-                results = [_plan_for(p, sub_qs) for p in stage_parts]
+                results = [_plan_for(p, sub_qs, hdr_qs) for p in stage_parts]
             encode_s += time.perf_counter() - tp0
             stage_plans = {}
-            for p, res in zip(stage_parts, results):
+            for p, (res, reused) in zip(stage_parts, results):
                 if isinstance(res, ValueError):
                     any_unsupported = True
                     prov["parts"][p.name] = {"status": "unsupported", "reason": str(res)[:500]}
                     continue
                 stage_plans[p.name] = res
-                prov["parts"][p.name] = {"status": "supported", "tokens": res.n_tokens, "tta": bool(p.tta),
-                                         "reads": len(res.variants), "pack": p.pack, "fields": len(sub_qs)}
+                if not is_subset and share_plan:
+                    sig = _sig(p)
+                    if sig is not None and sig not in full_plans_by_sig:
+                        full_plans_by_sig[sig] = res
+                entry = {"status": "supported", "tokens": res.n_tokens, "tta": bool(p.tta),
+                         "reads": len(res.variants), "pack": p.pack, "fields": len(sub_qs)}
+                if reused:
+                    entry["plan_reused"] = reused
+                prov["parts"][p.name] = entry
                 if res.groups is not None and any(len(gr) > 1 for gr in res.groups):
                     prov["parts"][p.name]["split_calls"] = [len(gr) for gr in res.groups]
             stage_supported = [p for p in stage_parts if p.name in stage_plans]

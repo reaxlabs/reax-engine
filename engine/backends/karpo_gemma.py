@@ -125,20 +125,39 @@ class KarpoGemmaBackend:
         (seq,) = self.layout.plan({"state": state, "questions": {"q": question}}, self.max_input_tokens)
         return Encoded(payload=seq, n_tokens=seq.length, n_options=seq.counts[0], aux=question["type"])
 
-    def encode_request(self, state, questions: dict) -> RequestPlan:
+    def encode_request(self, state, questions: dict, *, header_questions: dict | None = None) -> RequestPlan:
         """The unified request-level hook (backends/base.py RequestLevel). One question: the per-question item `encode`
-        (one block, the path of every P300 item and of the GPU parity run). Several questions: ONE item in the author's
-        layout (shared block + one branch per question, `encode_block`), whose run() result is {question id: probs}."""
-        if len(questions) == 1:
+        (one block, the path of every P300 item and of the GPU parity run). Several questions (or a 1-question escalated
+        subset of a multi-question request when header_questions has >1 entries): ONE item in the author's layout
+        (shared block + one branch per question, `encode_block`), whose run() result is {question id: probs}."""
+        multi_hdr = header_questions is not None and len(header_questions) > 1
+        if len(questions) == 1 and not multi_hdr:
             (qid, q), = questions.items()
             return RequestPlan([self.encode(state, q)], lambda results: {qid: results[0]})
-        return RequestPlan([self.encode_block(state, questions)], lambda results: results[0])
+        return RequestPlan([self.encode_block(state, questions, header_questions=header_questions)], lambda results: results[0])
 
-    def encode_block(self, state, questions: dict) -> Encoded:
+    def encode_block(self, state, questions: dict, *, header_questions: dict | None = None) -> Encoded:
         """A whole request (any number of questions) in the author's layout; run() returns {question id: probs} for it."""
-        parts = self.layout.plan({"state": state, "questions": questions}, self.max_input_tokens)
+        parts = self.layout.plan({"state": state, "questions": questions}, self.max_input_tokens, header_questions=header_questions)
         return Encoded(payload=parts, n_tokens=sum(p.length for p in parts), n_options=0,
                        aux={k: q["type"] for k, q in questions.items()})
+
+    def plan_signature(self) -> tuple:
+        """Tokenization/layout identity for safe PartPlan sharing across karpo-family stages."""
+        return (self.family, self.max_input_tokens, tuple(self.layout.prefix), tuple(self.layout.tail),
+                tuple(self.layout.labels), tuple(self.layout.specials))
+
+    def slice_request_plan(self, prev_rplan: RequestPlan, sub_questions: dict) -> RequestPlan:
+        """Zero-tokenization subset plan sliced from an earlier full karpo-family RequestPlan (preserves header & segments)."""
+        if len(prev_rplan.items) != 1:
+            raise ValueError("slice_request_plan expects a single-item RequestPlan")
+        e = prev_rplan.items[0]
+        seqs = e.payload if isinstance(e.payload, list) else [e.payload]
+        keep = list(sub_questions)
+        sliced = K.slice_sequences(seqs, keep, self.max_input_tokens)
+        enc = Encoded(payload=sliced, n_tokens=sum(p.length for p in sliced), n_options=0,
+                      aux={k: q["type"] for k, q in sub_questions.items()})
+        return RequestPlan([enc], lambda results: results[0])
 
     def run(self, batch):
         """Option probabilities per item (single-question items), or {question id: probs} for encode_block items."""

@@ -248,15 +248,26 @@ class Layout:
             ids += self.open + [label] + self.close + self.text(text) + self.newline
         return ids + self.tail
 
-    def plan(self, request: dict, max_length: int | None = DEFAULT_MAX_LENGTH) -> list:
-        """blocks.BlockLayout.plan for a text-only request: one sequence, or parts that each repeat the shared block."""
+    def plan(self, request: dict, max_length: int | None = DEFAULT_MAX_LENGTH,
+             header_questions: dict | Sequence[dict] | None = None) -> list:
+        """blocks.BlockLayout.plan for a text-only request: one sequence, or parts that each repeat the shared block.
+        header_questions: optional full question list/mapping of the original request for per-field cascade escalation;
+        preserves both the shared-block header and multi-segment isolation (seg=0 vs seg=1..) so escalated branches
+        attend identically to a full multi-question forward pass."""
         validate(request, len(self.codes))
         refuse_images(request)
         items = list(request["questions"].items())
-        shared = self.shared(request["state"], [q for _, q in items])
+        if header_questions is None:
+            hdr_qs = [q for _, q in items]
+        elif isinstance(header_questions, dict):
+            hdr_qs = list(header_questions.values())
+        else:
+            hdr_qs = list(header_questions)
+        shared = self.shared(request["state"], hdr_qs)
         branches = [(key, len(options(q)[0]), self.branch(q)) for key, q in items]
         limit = max_length or float("inf")
-        if len(items) == 1:
+        multi_seg = len(items) > 1 or (header_questions is not None and len(hdr_qs) > 1)
+        if not multi_seg:
             ids = shared + branches[0][2]
             if len(ids) > limit:
                 raise LengthError(f"question {items[0][0]!r} needs {len(ids)} tokens; the limit is {max_length}")
@@ -276,6 +287,61 @@ class Layout:
             cur["pos"].extend(range(n, n + len(ids)))
             cur["seg"].extend([len(cur["keys"])] * len(ids))
         return [Sequence_(tuple(c["keys"]), tuple(c["counts"]), c["ids"], c["pos"], c["seg"], c["markers"]) for c in out]
+
+
+def slice_sequences(seqs: Sequence[Sequence_], keep_keys: Sequence[str], max_length: int | None = DEFAULT_MAX_LENGTH) -> list:
+    """Slice already-tokenized multi-segment Sequence_ objects to keep only `keep_keys` while preserving the exact shared
+    block (seg == 0) and branch token IDs. Token-for-token identical to Layout.plan(sub_req, header_questions=all_qs)."""
+    if not seqs or not keep_keys:
+        raise ValueError("slice_sequences requires non-empty seqs and keep_keys")
+    # Extract shared block (seg == 0) from seqs[0] and per-key branch tokens across all seqs
+    s0 = seqs[0]
+    n_shared = 0
+    while n_shared < len(s0.segments) and s0.segments[n_shared] == 0:
+        n_shared += 1
+    shared_ids = s0.input_ids[:n_shared]
+    by_key = {}
+    for s in seqs:
+        if len(s.keys) == 1 and all(g == 0 for g in s.segments):
+            # Single-Q full sequence (no multi-seg boundary): only valid if keeping that exact key
+            by_key[s.keys[0]] = (s.counts[0], None, s)
+            continue
+        # Multi-segment sequence: segments 1..len(s.keys) correspond to s.keys[0..]
+        seg_ranges = {}
+        idx = 0
+        L = len(s.segments)
+        while idx < L:
+            seg = s.segments[idx]
+            start = idx
+            while idx < L and s.segments[idx] == seg:
+                idx += 1
+            if seg > 0:
+                seg_ranges[seg] = (start, idx)
+        for j, (key, count) in enumerate(zip(s.keys, s.counts), 1):
+            a, b = seg_ranges[j]
+            by_key[key] = (count, s.input_ids[a:b], None)
+    if len(keep_keys) == 1 and keep_keys[0] in by_key and by_key[keep_keys[0]][2] is not None:
+        return [by_key[keep_keys[0]][2]]
+    limit = max_length or float("inf")
+    out, cur = [], None
+    for key in keep_keys:
+        if key not in by_key:
+            raise KeyError(f"slice_sequences: key {key!r} not in planned sequences")
+        count, branch_ids, _ = by_key[key]
+        if branch_ids is None:
+            raise ValueError(f"slice_sequences: key {key!r} came from a single-segment sequence")
+        if n_shared + len(branch_ids) > limit:
+            raise LengthError(f"question {key!r} needs {n_shared + len(branch_ids)} tokens with the shared block; the limit is {max_length}")
+        if cur is None or len(cur["ids"]) + len(branch_ids) > limit:
+            cur = {"ids": list(shared_ids), "pos": list(range(n_shared)), "seg": [0] * n_shared, "markers": [], "keys": [], "counts": []}
+            out.append(cur)
+        cur["markers"].append(len(cur["ids"]) + len(branch_ids) - 1)
+        cur["keys"].append(key)
+        cur["counts"].append(count)
+        cur["ids"].extend(branch_ids)
+        cur["pos"].extend(range(n_shared, n_shared + len(branch_ids)))
+        cur["seg"].extend([len(cur["keys"])] * len(branch_ids))
+    return [Sequence_(tuple(c["keys"]), tuple(c["counts"]), c["ids"], c["pos"], c["seg"], c["markers"]) for c in out]
 
 
 def chat_pieces(tokenizer: Any) -> tuple[str, str]:

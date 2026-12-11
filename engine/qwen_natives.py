@@ -546,10 +546,12 @@ class D3UTemplate:
         validated = int(dc["validated_length"]) if dc.get("validated_length") else None
         self.max_length = limit if validated is None else min(validated, limit or validated)
 
-    def encode_request(self, state, questions: Mapping) -> tuple[dict, dict]:
+    def encode_request(self, state, questions: Mapping, *, header_questions: Mapping | None = None) -> tuple[dict, dict]:
         """-> ({qid: (ids, n_options, state_block)}, info{"temperature", "header"}); a question that fails validation
-        raises ValueError (the author answers it with invalid_question; the server refuses the request)."""
-        header = d3u_header(questions)
+        raises ValueError (the author answers it with invalid_question; the server refuses the request).
+        header_questions: optional full question mapping of the original request for per-field cascade escalation;
+        preserves both the header-v1 question list and temperature_by_questions(len(header)) while encoding only `questions`."""
+        header = d3u_header(header_questions if header_questions is not None else questions)
         out = {}
         for k, q in questions.items():
             n = d3_contract.normalize_question(q)

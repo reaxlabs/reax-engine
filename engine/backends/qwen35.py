@@ -243,20 +243,20 @@ class Qwen35Backend:
         depends on the whole request); None for every other family, so serve.py keeps their per-question path unchanged."""
         return self._request_plan if self.family in REQUEST_LEVEL_FAMILIES else None
 
-    def _request_plan(self, state, questions):
+    def _request_plan(self, state, questions, *, header_questions=None):
         """RequestPlan: one item per question (the rows of encode_rows, request order); combine maps results back by order."""
-        rows = self.encode_rows(state, questions)
+        rows = self.encode_rows(state, questions, header_questions=header_questions)
         keys = list(rows)
         return RequestPlan([rows[k] for k in keys], lambda results: dict(zip(keys, results)))
 
-    def encode_rows(self, state, questions):
+    def encode_rows(self, state, questions, *, header_questions=None):
         """{qid: Encoded} for a whole request: cerno (read-twice rule over the request) and d3u (header-v1 + per-request
         temperature); other families encode question by question."""
         if self.family == "cerno":
             rows, _ = self._tmpl.encode_request(state, questions)
             out = {k: Encoded(ids, len(ids), n) for k, (ids, n) in rows.items()}
         elif self.family == "d3u":
-            rows, info = self._tmpl.encode_request(state, questions)
+            rows, info = self._tmpl.encode_request(state, questions, header_questions=header_questions)
             out = {k: Encoded(ids, len(ids), n, sb if self.prefix_bidir else None, info["temperature"]) for k, (ids, n, sb) in rows.items()}
         else:
             return {k: self.encode(state, q) for k, q in questions.items()}

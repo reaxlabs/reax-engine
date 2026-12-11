@@ -67,7 +67,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     """
 
     def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
-                 stream_precision=None, embed_host=False, graph_pool=None, nvfp4_dir=None, **kw):
+                 stream_precision=None, embed_host=False, embed_host_group=None, graph_pool=None, nvfp4_dir=None, **kw):
         kw.pop("attn", None)
         # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
         # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
@@ -107,7 +107,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             TA.enable(self.packed, self.max_input_tokens)
         self._torch = torch
         self.graphs_opt, self.graphs_max_tokens, self.graphs = bool(graphs), int(graphs_max_tokens), None
-        self.embed_host, self._host_w = bool(embed_host), None
+        self.embed_host, self.embed_host_group, self._host_w = bool(embed_host), embed_host_group, None
         # graph_pool (name): parts that never run concurrently (one reax14 stream group) capture into ONE shared CUDA-graph
         # memory pool; the graphs' inputs/outputs live outside the pool, so nothing in it outlives a replay
         self.graph_pool = graph_pool
@@ -282,8 +282,25 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                 from engine.host_embed import HostTable
             except ImportError:
                 from ..host_embed import HostTable
-            self._host_w = HostTable(w, self.device)
-            table_rec = self._host_w.probe()
+            shared_hit = False
+            saved_ram_bytes = 0
+            pool_key = (self.embed_host_group, str(self.device)) if self.embed_host_group else None
+            if pool_key and pool_key in _HOST_EMBED_POOLS:
+                cand_table, cand_rec = _HOST_EMBED_POOLS[pool_key]
+                w_cpu = w.detach().to("cpu")
+                if (w_cpu.shape == cand_table.table.shape and w_cpu.dtype == cand_table.table.dtype
+                        and torch.equal(w_cpu.view(torch.int16) if w_cpu.dtype == torch.bfloat16 else w_cpu,
+                                        cand_table.table.view(torch.int16) if cand_table.table.dtype == torch.bfloat16 else cand_table.table)):
+                    self._host_w = cand_table
+                    table_rec = {**cand_rec, "shared_from_pool": self.embed_host_group}
+                    shared_hit = True
+                    saved_ram_bytes = int(w_cpu.numel() * w_cpu.element_size())
+                del w_cpu
+            if not shared_hit:
+                self._host_w = HostTable(w, self.device)
+                table_rec = self._host_w.probe()
+                if pool_key:
+                    _HOST_EMBED_POOLS[pool_key] = (self._host_w, table_rec)
             got = self._host_embed(probe)
             if ref.dtype != got.dtype or ref.shape != got.shape or not torch.equal(ref, got):
                 self._host_w = None
@@ -293,8 +310,13 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         del w, ref, got
         self.packed.embed = self._host_embed            # instance attribute shadows Packed.embed (eager path)
         torch.cuda.empty_cache()
-        return {"embed_host": True, "embed_host_bitexact_probe_ids": 4096, "embed_host_table": table_rec,
-                "embed_freed_bytes": before - torch.cuda.memory_allocated()}
+        rec = {"embed_host": True, "embed_host_bitexact_probe_ids": 4096, "embed_host_table": table_rec,
+               "embed_freed_bytes": before - torch.cuda.memory_allocated()}
+        if self.embed_host_group:
+            rec["embed_host_group"] = self.embed_host_group
+            rec["embed_host_shared"] = shared_hit
+            rec["embed_host_saved_ram_bytes"] = saved_ram_bytes
+        return rec
 
     # ------------------------------------------------------------------------------------------------ packing
     def packs(self, seqs):
@@ -348,6 +370,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
 
 
 _GRAPH_POOLS: dict = {}
+_HOST_EMBED_POOLS: dict = {}
 
 
 def _scaled(emb, rows):
