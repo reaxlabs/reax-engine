@@ -16,6 +16,7 @@ activation quantizer engine/fp4_triton.nvfp4_quant_static (round-to-nearest-even
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -33,6 +34,25 @@ E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
 def _two_level_available() -> bool:
     return hasattr(F, "scaled_mm") and hasattr(F, "ScalingType") and hasattr(F, "SwizzleType")
+
+
+@dataclass
+class Nvfp4Quantized:
+    """An activation quantized ONCE into NVFP4 with static global scale `xg` for every projection sharing that `xg`."""
+
+    xq: torch.Tensor                 # (M, K/2) float4_e2m1fn_x2
+    xs: torch.Tensor                 # swizzled float8_e4m3fn scales
+    xg: torch.Tensor                 # [1] fp32 global scale (identity-checked by consumers)
+    xg0: torch.Tensor                # scalar fp32 global scale
+    shape: torch.Size                # original activation shape (..., K)
+    dtype: torch.dtype               # original activation dtype (bf16)
+    raw: torch.Tensor | None = None  # original bf16 tensor for marker slicing in last_layer_at_markers
+
+    def __getitem__(self, index):
+        """Support `x[:, p.markers]` in karpo Packed.last_layer_at_markers without touching full-sequence xq."""
+        if self.raw is None:
+            raise TypeError("Nvfp4Quantized cannot be sliced without raw tensor")
+        return self.raw[index]
 
 
 class Nvfp4Linear(torch.nn.Module):
@@ -53,6 +73,7 @@ class Nvfp4Linear(torch.nn.Module):
         self.register_buffer("xg", xg.reshape(1).contiguous())     # quantizer input ([1] fp32 on the device)
         self.register_buffer("alpha", (wg * xg).to(torch.float32))
         self._two = _two_level_available()
+        self._shared_xg: torch.Tensor | None = None
 
     def dequant(self, rows: int | None = None) -> torch.Tensor:
         """float32 [rows, K] = the first `rows` rows of the weight this module multiplies by (load-time check vs BF16)."""
@@ -63,22 +84,32 @@ class Nvfp4Linear(torch.nn.Module):
         s = _unblock(self.ws.view(torch.uint8), self.out_features, self.in_features // 16)[:n].view(torch.float8_e4m3fn).float()
         return (vals.view(n, -1, 16) * s[..., None]).reshape(n, self.in_features) * self.wg0
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shape = x.shape
-        x2 = x.reshape(-1, shape[-1])
-        if not x2.is_contiguous():
-            x2 = x2.contiguous()
-        xq, xs, _ = _fp4t.nvfp4_quant_static(x2, self.xg)
+    def forward_quantized(self, xq: torch.Tensor, xs: torch.Tensor, shape: torch.Size, dtype: torch.dtype) -> torch.Tensor:
+        """Run the NVFP4 block-scaled MMA on an already-quantized activation `(xq, xs)` with this layer's `xg0`."""
         if self._two:
             S, R = F.ScalingType, F.SwizzleType
             y = F.scaled_mm(xq, self.wq.t(), scale_a=[xs, self.xg0], scale_recipe_a=[S.BlockWise1x16, S.TensorWise],
                             scale_b=[self.ws, self.wg0], scale_recipe_b=[S.BlockWise1x16, S.TensorWise],
                             swizzle_a=[R.SWIZZLE_32_4_4, R.NO_SWIZZLE], swizzle_b=[R.SWIZZLE_32_4_4, R.NO_SWIZZLE],
-                            output_dtype=x.dtype)
+                            output_dtype=dtype)
         else:
-            y = torch._scaled_mm(xq, self.wq.t(), scale_a=xs, scale_b=self.ws, out_dtype=x.dtype)
-            y = y * self.alpha.to(x.dtype)
+            y = torch._scaled_mm(xq, self.wq.t(), scale_a=xs, scale_b=self.ws, out_dtype=dtype)
+            y = y * self.alpha.to(dtype)
         return y.reshape(*shape[:-1], self.out_features)
+
+    def forward(self, x: torch.Tensor | Nvfp4Quantized) -> torch.Tensor:
+        if isinstance(x, Nvfp4Quantized):
+            if self._shared_xg is not None and x.xg is self._shared_xg:
+                return self.forward_quantized(x.xq, x.xs, x.shape, x.dtype)
+            if x.raw is None:
+                raise RuntimeError("Nvfp4Linear received Nvfp4Quantized with non-matching global scale and no raw fallback")
+            x = x.raw
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1])
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        xq, xs, _ = _fp4t.nvfp4_quant_static(x2, self.xg)
+        return self.forward_quantized(xq, xs, shape, x.dtype)
 
 
 def _unblock(flat: torch.Tensor, rows: int, cols: int) -> torch.Tensor:

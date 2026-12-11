@@ -67,7 +67,8 @@ class KarpoPackedBackend(KarpoGemmaBackend):
     """
 
     def __init__(self, model_dir, *, pack_tokens=65536, triton_attention=False, graphs=False, graphs_max_tokens=8192,
-                 stream_precision=None, embed_host=False, embed_host_group=None, graph_pool=None, nvfp4_dir=None, **kw):
+                 stream_precision=None, embed_host=False, embed_host_group=None, graph_pool=None, nvfp4_dir=None,
+                 nvfp4_fused=False, **kw):
         kw.pop("attn", None)
         # stream_precision ("fp8" | "fp8_rowwise"): load the BF16 checkpoint to host RAM and move it to the GPU one decoder layer at
         # a time, quantizing each layer on arrival, so a second 31B part loads next to a resident one (the BF16 copy never sits on
@@ -99,6 +100,10 @@ class KarpoPackedBackend(KarpoGemmaBackend):
         if self.preloaded_precision == "fp8_rowwise":
             from karpo_decision.serve import fp8 as KF
             self.packed.norm_input, self.packed.mlp = KF.norm, KF.mlp     # quantize each activation once, fused
+        self.nvfp4_fused = bool(nvfp4_fused)
+        if self.nvfp4_fused and self.preloaded_precision == "nvfp4":
+            fused_rec = _install_nvfp4_fused_hooks(self.packed, self.model)
+            self.preload_record["nvfp4_fused"] = fused_rec
         self.triton_attention = bool(triton_attention)
         if self.triton_attention:
             if self.cfg["attention"] != "bidirectional":
@@ -371,6 +376,68 @@ class KarpoPackedBackend(KarpoGemmaBackend):
 
 _GRAPH_POOLS: dict = {}
 _HOST_EMBED_POOLS: dict = {}
+
+
+def _install_nvfp4_fused_hooks(packed, model) -> dict:
+    """Opt-in bit-exact NVFP4 activation-quant sharing + fused gelu_mul->nvfp4_quant_static for Gemma4 Packed layers:
+    - Shares one nvfp4_quant_static(x, xg) across (q_proj, k_proj[, v_proj]) and across (gate_proj, up_proj) whenever
+      their calibrated static input_global_scale `xg` is bit-identical (eliminates ~170 redundant quant launches / forward).
+    - Fuses gelu_pytorch_tanh(gate) * up + nvfp4_quant_static for down_proj (eliminates 60 launches + BF16 DRAM roundtrip)."""
+    import torch
+    from karpo_decision.families.gemma import fused
+    try:
+        from engine.nv4_ct import Nvfp4Linear, Nvfp4Quantized
+        from engine import fp4_triton as _fp4t
+    except ImportError:
+        from ..nv4_ct import Nvfp4Linear, Nvfp4Quantized
+        from .. import fp4_triton as _fp4t
+
+    qkv_shared = mlp_shared = mlp_gelu_fused = 0
+    for layer in model.layers:
+        attn = layer.self_attn
+        projs = [getattr(attn, n, None) for n in ("q_proj", "k_proj", "v_proj") if getattr(attn, n, None) is not None]
+        if projs and all(isinstance(p, Nvfp4Linear) for p in projs) and all(torch.equal(p.xg, projs[0].xg) for p in projs[1:]):
+            xg_ref, xg0_ref = projs[0].xg, projs[0].xg0
+            layer.input_layernorm._nv4_xg = xg_ref
+            layer.input_layernorm._nv4_xg0 = xg0_ref
+            for p in projs:
+                p._shared_xg = xg_ref
+            qkv_shared += 1
+        ml = layer.mlp
+        mprojs = [getattr(ml, n, None) for n in ("gate_proj", "up_proj") if getattr(ml, n, None) is not None]
+        if len(mprojs) == 2 and all(isinstance(p, Nvfp4Linear) for p in mprojs) and torch.equal(mprojs[0].xg, mprojs[1].xg):
+            xg_ref, xg0_ref = mprojs[0].xg, mprojs[0].xg0
+            layer.pre_feedforward_layernorm._nv4_xg = xg_ref
+            layer.pre_feedforward_layernorm._nv4_xg0 = xg0_ref
+            for p in mprojs:
+                p._shared_xg = xg_ref
+            mlp_shared += 1
+        if isinstance(getattr(ml, "down_proj", None), Nvfp4Linear):
+            mlp_gelu_fused += 1
+
+    def nv4_norm(module, x):
+        y = fused.norm(module, x)
+        xg = getattr(module, "_nv4_xg", None)
+        if xg is None:
+            return y
+        y2 = y.reshape(-1, y.shape[-1])
+        if not y2.is_contiguous():
+            y2 = y2.contiguous()
+        xq, xs, _ = _fp4t.nvfp4_quant_static(y2, xg)
+        return Nvfp4Quantized(xq, xs, xg, module._nv4_xg0, y.shape, y.dtype, raw=y)
+
+    def nv4_mlp(module, x):
+        gate = module.gate_proj(x)
+        up = module.up_proj(x)
+        down = module.down_proj
+        if isinstance(down, Nvfp4Linear):
+            xq, xs, _ = _fp4t.gelu_mul_nvfp4_static(gate, up, down.xg)
+            return down.forward_quantized(xq, xs, gate.shape, gate.dtype)
+        return down(fused.gelu_mul(gate, up))
+
+    packed.norm_input = nv4_norm
+    packed.mlp = nv4_mlp
+    return {"qkv_shared_layers": qkv_shared, "mlp_shared_layers": mlp_shared, "mlp_gelu_fused_layers": mlp_gelu_fused}
 
 
 def _scaled(emb, rows):

@@ -66,6 +66,22 @@ def _silu_mul_quant_kernel(gu_ptr, g_ptr, out_ptr, sc_ptr, I, CB, NB: tl.constex
 
 
 @triton.jit
+def _gelu_mul_quant_kernel(gate_ptr, up_ptr, g_ptr, out_ptr, sc_ptr, I, CB, NB: tl.constexpr):
+    """Fused gelu_pytorch_tanh(gate) * up (bf16-rounded, matching karpo fused._gelu_mul) + NVFP4 static quant."""
+    row, pk = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    g = tl.load(g_ptr)
+    blk0 = pk * NB
+    offs = (blk0 + tl.arange(0, NB))[:, None] * 16 + tl.arange(0, 16)[None, :]
+    gate = tl.load(gate_ptr + row * I + offs).to(tl.float32)
+    up = tl.load(up_ptr + row * I + offs).to(tl.float32)
+    inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+    act = 0.5 * gate * (1.0 + libdevice.tanh(inner))
+    h = (act * up).to(tl.bfloat16).to(tl.float32)
+    code, sb = _quant16(h, g, NB)
+    _store(code, sb, out_ptr, sc_ptr, row, blk0, I, CB, NB)
+
+
+@triton.jit
 def _add_rms_quant_kernel(h_ptr, d_ptr, w_ptr, g_ptr, ho_ptr, x_ptr, out_ptr, sc_ptr, eps, K, CB, N: tl.constexpr,
                           NBLK: tl.constexpr, NB: tl.constexpr, HAS_X: tl.constexpr):
     """h' = h + d (bf16); x = rmsnorm(h') * (1 + w) (bf16, written only if HAS_X); NVFP4 static quant of x. One row per program."""
@@ -164,6 +180,21 @@ def silu_mul_nvfp4_static(gu: torch.Tensor, g: torch.Tensor):
     out, sc, CB = _alloc(M, I, gu.device)
     nb = _nb(I)
     _silu_mul_quant_kernel[(M, I // (16 * nb))](gu, g, out, sc, I, CB, NB=nb)
+    return out.view(torch.float4_e2m1fn_x2), sc.view(torch.float8_e4m3fn), g
+
+
+def gelu_mul_nvfp4_static(gate: torch.Tensor, up: torch.Tensor, g: torch.Tensor):
+    """gate, up [..., I] bf16 -> NVFP4 (packed, scales, g) of gelu_pytorch_tanh(gate) * up in one fused kernel."""
+    g2 = gate.reshape(-1, gate.shape[-1])
+    u2 = up.reshape(-1, up.shape[-1])
+    if not g2.is_contiguous():
+        g2 = g2.contiguous()
+    if not u2.is_contiguous():
+        u2 = u2.contiguous()
+    M, I = g2.shape
+    out, sc, CB = _alloc(M, I, g2.device)
+    nb = _nb(I)
+    _gelu_mul_quant_kernel[(M, I // (16 * nb))](g2, u2, g, out, sc, I, CB, NB=nb)
     return out.view(torch.float4_e2m1fn_x2), sc.view(torch.float8_e4m3fn), g
 
 

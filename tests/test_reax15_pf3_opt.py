@@ -242,5 +242,25 @@ class TestEnsembleHeaderAndSharedPlan(unittest.TestCase):
         self.assertEqual(prov1["parts"]["soup"]["plan_reused"], "full")
 
 
+class TestNvfp4QuantizedWrapper(unittest.TestCase):
+    def test_nvfp4_quantized_slicing_and_scale_identity(self):
+        try:
+            import torch
+            from engine.nv4_ct import Nvfp4Quantized
+        except ImportError:
+            self.skipTest("torch unavailable in CPU test env")
+        raw = torch.arange(24, dtype=torch.bfloat16).view(1, 6, 4)
+        xg = torch.tensor([0.5], dtype=torch.float32)
+        q = Nvfp4Quantized(
+            xq=torch.zeros((6, 2), dtype=torch.uint8),
+            xs=torch.zeros((16,), dtype=torch.uint8),
+            xg=xg, xg0=xg.reshape(()), shape=raw.shape, dtype=raw.dtype, raw=raw,
+        )
+        # Slicing for last_layer_at_markers returns raw BF16 slice
+        sliced = q[:, torch.tensor([1, 4])]
+        self.assertTrue(torch.equal(sliced, raw[:, [1, 4]]))
+        self.assertEqual(q.shape, torch.Size([1, 6, 4]))
+
+
 if __name__ == "__main__":
     unittest.main()
