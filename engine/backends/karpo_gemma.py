@@ -144,7 +144,10 @@ class KarpoGemmaBackend:
 
     def plan_signature(self) -> tuple | None:
         """Exact tokenization/layout identity for safe PartPlan sharing across karpo-family stages.
-        Hashes the effective tokenizer files in self.dir plus every layout piece; returns None if files are absent."""
+        Hashes the effective tokenizer files in self.dir once and caches the tuple; returns None if files are absent."""
+        cached = getattr(self, "_plan_sig_cache", False)
+        if cached is not False:
+            return cached
         import hashlib
         tok_files = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model",
                      "special_tokens_map.json", "added_tokens.json", "chat_template.jinja")
@@ -154,12 +157,15 @@ class KarpoGemmaBackend:
             if p.is_file():
                 digests.append((fn, hashlib.sha256(p.read_bytes()).hexdigest()))
         if not digests:
+            self._plan_sig_cache = None
             return None
         lay = self.layout
-        return (self.family, self.max_input_tokens, tuple(digests),
-                tuple(lay.prefix), tuple(lay.tail), tuple(lay.header), tuple(lay.item),
-                tuple(lay.newline), tuple(lay.context), tuple(lay.question), tuple(lay.options),
-                tuple(lay.open), tuple(lay.close), tuple(lay.labels), tuple(lay.specials))
+        sig = (self.family, self.max_input_tokens, tuple(digests),
+               tuple(lay.prefix), tuple(lay.tail), tuple(lay.header), tuple(lay.item),
+               tuple(lay.newline), tuple(lay.context), tuple(lay.question), tuple(lay.options),
+               tuple(lay.open), tuple(lay.close), tuple(lay.labels), tuple(lay.specials))
+        self._plan_sig_cache = sig
+        return sig
 
     def slice_request_plan(self, prev_rplan: RequestPlan, sub_questions: dict) -> RequestPlan:
         """Zero-tokenization subset plan sliced from an earlier full karpo-family RequestPlan (preserves header & segments)."""
