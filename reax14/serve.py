@@ -137,11 +137,13 @@ def public_provenance(diagnostics: Any) -> dict[str, Any]:
     """Per-request coverage record for the HTTP response (prompt text and probabilities stay out)."""
     if not isinstance(diagnostics, dict):
         return {}
-    parts = {name: {k: v for k, v in rec.items() if k in ("status", "reason", "tokens", "tta", "reads")}
+    parts = {name: {k: v for k, v in rec.items() if k in ("status", "reason", "tokens", "tta", "reads", "fields")}
              for name, rec in diagnostics.get("parts", {}).items()}
     out = {"coverage": diagnostics.get("coverage"), "parts": parts, "weights_used": diagnostics.get("weights_used")}
     if "gate" in diagnostics:
         out["gate"] = diagnostics["gate"]
+    if "field_parts" in diagnostics:
+        out["field_parts"] = diagnostics["field_parts"]
     return out
 
 

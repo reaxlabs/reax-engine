@@ -1,0 +1,87 @@
+{
+  "mode": "reax14",
+  "model_root": "/model",
+  "parts": [
+    {
+      "name": "karpo",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "weights_repo": "machinez/karpo-decision-31B-NVFP4",
+      "weights_revision": "2ab6b034047b35834d8e8b586479062a72b5e9a1",
+      "weights_revision_note": "standalone compressed-tensors NVFP4 of karpo-decision-31B @b8e6fd74 (422/422 non-projection tensors byte-identical)",
+      "dir": "part-karpo",
+      "precision": "nvfp4",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true,
+        "graphs_max_tokens": 2048,
+        "stream_precision": "nvfp4",
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192,
+        "nvfp4_dir": "part-karpo"
+      }
+    },
+    {
+      "name": "soup",
+      "model": "karpo-decision-31b",
+      "revision": "b8e6fd7463cea8662c556d6257955d7ef9c10d19",
+      "dir": "part-soup",
+      "precision": "fp8_rowwise",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "kernel": "packed",
+        "triton_attention": true,
+        "graphs": true,
+        "graphs_max_tokens": 2048,
+        "stream_precision": "fp8_rowwise",
+        "embed_host": true,
+        "graph_pool": "karpo-group",
+        "pack_tokens": 8192
+      }
+    },
+    {
+      "name": "d3u",
+      "model": "d3-ultra",
+      "revision": "37fee01926f3de396620e794201b074fb427ac2d",
+      "weights_repo": "vllm-sr/d3-ultra",
+      "weights_revision": "3ac9ff15579ca9193a0d44f4fa9056f2ea62731d",
+      "weights_revision_note": "3ac9ff15 differs from registry pin 37fee019 only in author runtime/docs; all 12 safetensors and head files have identical HF blob ids",
+      "dir": "part-d3u",
+      "precision": "fp8",
+      "weight": 1.0,
+      "tta": false,
+      "opts": {
+        "shared_state": true,
+        "shared_group": true,
+        "shared_until": 64,
+        "shared_mixq": false,
+        "embed_host": true,
+        "mlp_chunk": 24576
+      },
+      "pack": "request",
+      "max_pack_tokens": 24576,
+      "max_item_tokens": 100000
+    }
+  ],
+  "gate": {
+    "enabled": true,
+    "per_field": true,
+    "uncertainty": "margin",
+    "stages": [
+      {"part": "karpo", "tau": 0.25},
+      {"part": "soup", "tau": 0.35},
+      {"part": "d3u"}
+    ]
+  },
+  "parallel_parts": false,
+  "parallel_plan": false,
+  "production_opts": true,
+  "allow_unverified_precision": true,
+  "max_input_proxy_tokens": 160000,
+  "_note": "REAX 1.5 3-stage per-field selective cascade: karpo NVFP4 (tau=0.25) -> soup row-wise FP8 (tau=0.35) -> d3-ultra FP8; >32k requests fall through directly to d3u. Set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True."
+}

@@ -22,9 +22,14 @@ truncated or dropped: an item that alone exceeds the cap makes the part declare 
 plan time), and the coverage rule answers with the other parts.
 
 Options (all from config, defaults off):
-  gate  {"enabled": bool, "tau": float, "base": part name}  request-level gate: the base part runs first; the other
-        parts run only when the base part's largest field uncertainty (1 - max option probability over the request's
-        questions) is > tau. tau <= 0 means the gate is always open (identical to gate off).
+  gate  request-level or per-field multi-stage cascade with lazy secondary planning (secondary/tertiary parts are
+        tokenized only when the gate escalates at least one field to them):
+          legacy binary: {"enabled": true, "base": part, "tau": float} (uncertainty "max": 1 - p_1; tau <= 0 always open)
+          cascade / per-field: {"enabled": true, "per_field": bool, "uncertainty": "margin"|"max",
+                                "stages": [{"part": name, "tau": float}, ..., {"part": name}]}
+        With per_field=true only questions whose current mixed distribution has uncertainty > tau are planned and run
+        on the next stage; an unsupported stage (ValueError at plan time, e.g. >32k) passes its active questions to the
+        next stage without truncating. "margin" uncertainty = 1 - (p_1 - p_2) (for binary/noul equals 1 - |2p - 1|).
   tta   per part: a second read of the request with every choice question's options in reversed order, mapped back by
         option key and averaged (equal weight) with the first read. noul and score keep their order (their option
         order carries meaning); in multi-question layouts they are read in both requests and averaged too.
@@ -298,21 +303,96 @@ def _as_list(p):
 
 
 # ------------------------------------------------------------------------------------------------ mixing
+UNCERTAINTY_METRICS = ("max", "margin")
+
+
+def mix_dist(question: dict, dists_for_q: dict, weights: dict) -> dict:
+    """Weighted mean distribution for one question over the parts in dists_for_q (weights renormalized)."""
+    keys = canonical_keys(question)
+    if len(dists_for_q) == 1:
+        only = next(iter(dists_for_q.values()))
+        s = math.fsum(only[k] for k in keys)
+        return {k: only[k] / s for k in keys}
+    total_w = math.fsum(weights[n] for n in dists_for_q)
+    p = {k: math.fsum(weights[n] * dists_for_q[n][k] for n in dists_for_q) / total_w for k in keys}
+    s = math.fsum(p.values())
+    return {k: v / s for k, v in p.items()}
+
+
 def mix(questions: dict, dists: dict, weights: dict) -> dict:
     """Per-option weighted mean of the parts' distributions; weights renormalized over the parts given."""
-    total_w = math.fsum(weights[n] for n in dists)
-    answers = {}
-    for qid, q in questions.items():
-        keys = canonical_keys(q)
-        p = {k: math.fsum(weights[n] * dists[n][qid][k] for n in dists) / total_w for k in keys}
-        s = math.fsum(p.values())
-        answers[qid] = answer_of(q, {k: v / s for k, v in p.items()})
-    return answers
+    return {qid: answer_of(q, mix_dist(q, {n: dists[n][qid] for n in dists}, weights))
+            for qid, q in questions.items()}
 
 
-def field_uncertainty(dist_by_qid: dict) -> float:
-    """Largest per-question uncertainty 1 - max option probability (noul: over its two options)."""
-    return max(1.0 - max(d.values()) for d in dist_by_qid.values())
+def question_uncertainty(dist: dict, metric: str = "max") -> float:
+    """Per-question uncertainty in [0, 1].
+    'max':    1 - p_1 (legacy request-level gate).
+    'margin': 1 - (p_1 - p_2); for binary/noul equals 1 - |2p - 1| (REAX 1.5 cascade)."""
+    if metric == "margin":
+        ps = sorted(dist.values(), reverse=True)
+        return 1.0 - (ps[0] - (ps[1] if len(ps) > 1 else 0.0))
+    if metric == "max":
+        return 1.0 - max(dist.values())
+    raise ConfigError(f"gate.uncertainty must be one of {UNCERTAINTY_METRICS}")
+
+
+def field_uncertainty(dist_by_qid: dict, metric: str = "max") -> float:
+    """Largest per-question uncertainty across a request's questions."""
+    return max(question_uncertainty(d, metric) for d in dist_by_qid.values())
+
+
+def _parse_gate(gate: dict | None, names: list) -> dict:
+    """Validate and normalize gate config for both validate_config() and Ensemble.__init__()."""
+    g = dict(gate or {})
+    if not g.get("enabled"):
+        return {"enabled": False}
+    name_set = set(names)
+    per_field = g.get("per_field", False)
+    if not isinstance(per_field, bool):
+        raise ConfigError("gate.per_field must be a boolean")
+    has_stages = "stages" in g and g["stages"] is not None
+    default_metric = "margin" if (per_field or has_stages) else "max"
+    metric = g.get("uncertainty", default_metric)
+    if metric not in UNCERTAINTY_METRICS:
+        raise ConfigError(f"gate.uncertainty must be one of {UNCERTAINTY_METRICS}")
+    if has_stages:
+        raw = g["stages"]
+        if not isinstance(raw, list) or len(raw) < 2:
+            raise ConfigError("gate.stages must be a list of at least 2 stages")
+        seen = set()
+        stages = []
+        for i, st in enumerate(raw):
+            if not isinstance(st, dict):
+                raise ConfigError(f"gate.stages[{i}] must be an object")
+            pname = st.get("part")
+            if pname not in name_set:
+                raise ConfigError(f"gate.stages[{i}].part must name a configured part")
+            if pname in seen:
+                raise ConfigError(f"gate.stages[{i}].part {pname!r} is repeated")
+            seen.add(pname)
+            tau = st.get("tau")
+            if i == len(raw) - 1:
+                if tau is not None:
+                    raise ConfigError("gate.stages last stage must not set tau (or set tau to null)")
+            else:
+                if isinstance(tau, bool) or not isinstance(tau, (int, float)) or not math.isfinite(tau):
+                    raise ConfigError(f"gate.stages[{i}].tau must be a finite number")
+                tau = float(tau)
+            stages.append(([pname], tau))
+        if seen != name_set:
+            raise ConfigError(f"gate.stages must name every configured part once: {sorted(seen)} vs {sorted(name_set)}")
+        return {"enabled": True, "per_field": per_field, "uncertainty": metric, "stages": stages, "legacy": False}
+    base = g.get("base")
+    if base not in name_set:
+        raise ConfigError("gate.base must name a part")
+    tau = g.get("tau")
+    if isinstance(tau, bool) or not isinstance(tau, (int, float)) or not math.isfinite(tau):
+        raise ConfigError("gate.tau must be a number")
+    rest = [n for n in names if n != base]
+    stages = [([base], float(tau))] + ([(rest, None)] if rest else [])
+    return {"enabled": True, "per_field": per_field, "uncertainty": metric, "stages": stages,
+            "base": base, "tau": float(tau), "legacy": not per_field and "uncertainty" not in g}
 
 
 # ------------------------------------------------------------------------------------------------ ensemble
@@ -329,10 +409,7 @@ class Ensemble:
         self.parts = list(parts)
         self.by_name = {p.name: p for p in parts}
         self.gate = dict(gate or {})
-        if self.gate.get("enabled"):
-            if self.gate.get("base") not in self.by_name:
-                raise ConfigError("gate.base must name a part")
-            float(self.gate.get("tau", 0.0))
+        self._gate = _parse_gate(self.gate, names)
         self.model_name = model_name
         self.parallel = parallel     # parallel(list of zero-arg callables) -> list of results; None = sequential
         self.plan_threads = False    # set by the config (parallel_plan): plan the parts in a thread pool
@@ -352,6 +429,8 @@ class Ensemble:
         """-> (response {"model", "answers"}, provenance). Raises Unsupported if no part supports the request."""
         t0 = time.perf_counter()
         prov = {"parts": {}, "weights_config": self.weights}
+        if self._gate["enabled"]:
+            return self._call_gated(state, questions, t0, prov)
         plans = {}
 
         def _plan(p):
@@ -392,23 +471,7 @@ class Ensemble:
             timings[p.name + "_ms"] = 1000 * (time.perf_counter() - t)
             return d
 
-        dists = {}
-        gate = self.gate
-        base = gate.get("base")
-        if gate.get("enabled") and base in plans and len(supported) > 1:
-            dists[base] = run(self.by_name[base])
-            u = field_uncertainty(dists[base])
-            tau = float(gate.get("tau", 0.0))
-            open_ = tau <= 0 or u > tau
-            prov["gate"] = {"base": base, "tau": tau, "max_field_uncertainty": u, "open": open_}
-            rest = [p for p in supported if p.name != base]
-            if open_:
-                dists.update(self._run_many(rest, run))
-            else:
-                for p in rest:
-                    prov["parts"][p.name]["status"] = "skipped_by_gate"
-        else:
-            dists.update(self._run_many(supported, run))
+        dists = self._run_many(supported, run)
         for n in dists:
             prov["parts"][n]["status"] = "used"
         used_w = {n: self.weights[n] for n in dists}
@@ -418,6 +481,116 @@ class Ensemble:
         timings["total_ms"] = 1000 * (time.perf_counter() - t0)
         prov["timings_ms"] = timings
         prov["part_probabilities"] = dists
+        return {"model": self.model_name, "answers": answers}, prov
+
+    def _call_gated(self, state, questions: dict, t0: float, prov: dict):
+        """Staged cascade with lazy secondary planning and optional per-field selective escalation."""
+        g = self._gate
+        per_field = g["per_field"]
+        metric = g["uncertainty"]
+        stages = g["stages"]
+        active_qids = list(questions)
+        accum = {qid: {} for qid in active_qids}
+        part_dists = {}
+        timings = {}
+        encode_s = 0.0
+        stage_log = []
+        any_unsupported = False
+
+        def _plan_for(p, qs):
+            try:
+                return plan_part(p, state, qs)
+            except ValueError as exc:
+                return exc
+
+        for stage_names, tau_next in stages:
+            stage_parts = [self.by_name[n] for n in stage_names]
+            if not active_qids:
+                for p in stage_parts:
+                    prov["parts"][p.name] = {"status": "skipped_by_gate"}
+                continue
+            sub_qs = questions if len(active_qids) == len(questions) else {qid: questions[qid] for qid in active_qids}
+            tp0 = time.perf_counter()
+            if self.plan_threads and len(stage_parts) > 1:
+                results = list(self._plan_pool().map(lambda p: _plan_for(p, sub_qs), stage_parts))
+            else:
+                results = [_plan_for(p, sub_qs) for p in stage_parts]
+            encode_s += time.perf_counter() - tp0
+            stage_plans = {}
+            for p, res in zip(stage_parts, results):
+                if isinstance(res, ValueError):
+                    any_unsupported = True
+                    prov["parts"][p.name] = {"status": "unsupported", "reason": str(res)[:500]}
+                    continue
+                stage_plans[p.name] = res
+                prov["parts"][p.name] = {"status": "supported", "tokens": res.n_tokens, "tta": bool(p.tta),
+                                         "reads": len(res.variants), "pack": p.pack, "fields": len(sub_qs)}
+                if res.groups is not None and any(len(gr) > 1 for gr in res.groups):
+                    prov["parts"][p.name]["split_calls"] = [len(gr) for gr in res.groups]
+            stage_supported = [p for p in stage_parts if p.name in stage_plans]
+            if not stage_supported:
+                stage_log.append({"parts": stage_names, "fields": len(active_qids), "supported": False,
+                                  "tau": tau_next, "escalated_fields": len(active_qids)})
+                continue
+            if any(stage_plans[p.name].oversize for p in stage_supported):
+                _release_cached_gpu_memory()
+
+            def _exec(p, _plans=stage_plans, _qs=sub_qs):
+                t = time.perf_counter()
+                d = execute_part(p, _plans[p.name], _qs)
+                timings[p.name + "_ms"] = 1000 * (time.perf_counter() - t)
+                return d
+
+            stage_out = self._run_many(stage_supported, _exec)
+            for pname, d_by_qid in stage_out.items():
+                prov["parts"][pname]["status"] = "used"
+                part_dists[pname] = d_by_qid
+                for qid, dist in d_by_qid.items():
+                    accum[qid][pname] = dist
+
+            if tau_next is not None:
+                cur_u = {qid: question_uncertainty(mix_dist(questions[qid], accum[qid], self.weights), metric)
+                         for qid in active_qids}
+                max_u = max(cur_u.values())
+                if per_field:
+                    next_qids = [qid for qid in active_qids if tau_next <= 0 or cur_u[qid] > tau_next]
+                    open_ = bool(next_qids)
+                else:
+                    open_ = tau_next <= 0 or max_u > tau_next
+                    next_qids = active_qids if open_ else []
+                stage_log.append({"parts": stage_names, "fields": len(active_qids), "supported": True,
+                                  "tau": tau_next, "max_field_uncertainty": max_u, "open": open_,
+                                  "escalated_fields": len(next_qids)})
+                active_qids = next_qids
+            else:
+                stage_log.append({"parts": stage_names, "fields": len(active_qids), "supported": True,
+                                  "tau": None, "escalated_fields": 0})
+                active_qids = []
+
+        if any(not accum[qid] for qid in questions):
+            prov["coverage"] = "none"
+            reasons = "; ".join(f"{n}: {v['reason']}" for n, v in prov["parts"].items() if "reason" in v)
+            raise Unsupported("no part supports this request (" + reasons + "); input is never truncated")
+
+        prov["coverage"] = "partial" if any_unsupported else "all"
+        if g.get("legacy"):
+            s0 = stage_log[0] if stage_log else None
+            if s0 and s0["supported"] and len(stages) > 1:
+                prov["gate"] = {"base": g["base"], "tau": g["tau"],
+                                "max_field_uncertainty": s0["max_field_uncertainty"], "open": s0["open"]}
+        else:
+            prov["gate"] = {"per_field": per_field, "uncertainty": metric, "stages": stage_log,
+                            "open": any(bool(s.get("open")) for s in stage_log)}
+        if per_field:
+            prov["field_parts"] = {qid: list(accum[qid]) for qid in questions}
+        used_w = {n: self.weights[n] for n in part_dists}
+        s = math.fsum(used_w.values())
+        prov["weights_used"] = {n: w / s for n, w in used_w.items()}
+        answers = {qid: answer_of(q, mix_dist(q, accum[qid], self.weights)) for qid, q in questions.items()}
+        timings["encode_ms"] = 1000 * encode_s
+        timings["total_ms"] = 1000 * (time.perf_counter() - t0)
+        prov["timings_ms"] = timings
+        prov["part_probabilities"] = part_dists
         return {"model": self.model_name, "answers": answers}, prov
 
     def _run_many(self, parts, run):
@@ -448,14 +621,14 @@ def validate_config(cfg: dict) -> dict:
     parts = cfg.get("parts")
     if not isinstance(parts, list) or not 1 <= len(parts) <= 3:
         raise ConfigError("parts: a list of 1..3 parts")
-    names = set()
+    names = []
     for p in parts:
         for key in ("name", "model", "dir", "weight", "precision"):
             if key not in p:
                 raise ConfigError(f"part {p.get('name', '?')}: missing {key!r}")
         if p["name"] in names:
             raise ConfigError("part names must be unique")
-        names.add(p["name"])
+        names.append(p["name"])
         w = p["weight"]
         if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(w) or w <= 0:
             raise ConfigError(f"part {p['name']}: weight must be a positive number")
@@ -482,13 +655,7 @@ def validate_config(cfg: dict) -> dict:
         mi = p.get("max_item_tokens", 0)
         if not isinstance(mi, int) or isinstance(mi, bool) or mi < 0 or (mi and (not m or mi < m)):
             raise ConfigError(f"part {p['name']}: max_item_tokens must be 0 or an integer >= max_pack_tokens")
-    gate = cfg.get("gate", {"enabled": False})
-    if gate.get("enabled"):
-        if gate.get("base") not in names:
-            raise ConfigError("gate.base must name a part")
-        tau = gate.get("tau")
-        if not isinstance(tau, (int, float)) or isinstance(tau, bool) or not math.isfinite(tau):
-            raise ConfigError("gate.tau must be a number")
+    _parse_gate(cfg.get("gate", {"enabled": False}), names)
     if int(cfg.get("max_input_proxy_tokens", 1)) <= 0:
         raise ConfigError("max_input_proxy_tokens must be positive")
     return cfg

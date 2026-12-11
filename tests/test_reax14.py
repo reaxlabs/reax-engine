@@ -415,6 +415,7 @@ class TestGate(unittest.TestCase):
         resp, prov = ens("s", QS)
         self.assertFalse(prov["gate"]["open"])
         self.assertEqual(prov["parts"]["d3u"]["status"], "skipped_by_gate")
+        self.assertEqual(d3u.encodes, 0)       # lazy secondary planning: skipped part is never tokenized
         self.assertEqual(d3u.runs, [])
         alone = solo(FakeBackend(seed=1), QS)
         self.assertAlmostEqual(resp["answers"]["a"]["probabilities"]["red"], alone["a"]["red"], places=12)
@@ -437,6 +438,126 @@ class TestGate(unittest.TestCase):
         cfg = base_config(gate={"enabled": True, "tau": "x", "base": "karpo"})
         with self.assertRaises(core.ConfigError):
             core.validate_config(cfg)
+        for bad_gate in (
+            {"enabled": True, "per_field": "yes", "base": "karpo", "tau": 0.3},
+            {"enabled": True, "uncertainty": "entropy", "base": "karpo", "tau": 0.3},
+            {"enabled": True, "stages": [{"part": "karpo"}]},
+            {"enabled": True, "stages": [{"part": "karpo", "tau": 0.3}, {"part": "karpo"}]},
+            {"enabled": True, "stages": [{"part": "karpo", "tau": 0.3}, {"part": "d3u", "tau": 0.4}]},
+            {"enabled": True, "stages": [{"part": "karpo", "tau": True}, {"part": "d3u"}]},
+            {"enabled": True, "stages": [{"part": "nope", "tau": 0.3}, {"part": "d3u"}]},
+        ):
+            with self.assertRaises(core.ConfigError, msg=repr(bad_gate)):
+                core.validate_config(base_config(gate=bad_gate))
+
+    def test_margin_vs_max_uncertainty(self):
+        d_choice = {"a": 0.55, "b": 0.35, "c": 0.05, "d": 0.05}
+        self.assertAlmostEqual(core.question_uncertainty(d_choice, "max"), 0.45, places=12)
+        self.assertAlmostEqual(core.question_uncertainty(d_choice, "margin"), 0.80, places=12)
+        d_noul = {"false": 0.30, "true": 0.70}
+        self.assertAlmostEqual(core.question_uncertainty(d_noul, "max"), 0.30, places=12)
+        self.assertAlmostEqual(core.question_uncertainty(d_noul, "margin"), 0.60, places=12)
+
+    def test_per_field_three_stage_selective_escalation_and_lazy_plan(self):
+        class FixedBackend(FakeBackend):
+            def __init__(self, table, **kw):
+                super().__init__(request_level=True, **kw)
+                self.table = table
+                self.seen_qids = []
+
+            def _encode_request(self, state, questions):
+                self.seen_qids.append(list(questions))
+                return super()._encode_request(state, questions)
+
+            def _probs(self, q):
+                return list(self.table[q["instructions"]])
+
+        qs = {
+            "easy": choice("x", "y", "z", instr="easy"),
+            "mid": choice("x", "y", "z", instr="mid"),
+            "hard": {"type": "noul", "instructions": "hard"},
+        }
+        # margin u = 1 - (p1 - p2):
+        # easy: karpo [0.95, 0.03, 0.02] -> u=0.08 <= 0.25 -> stops at karpo
+        # mid:  karpo [0.55, 0.40, 0.05] -> u=0.85 > 0.25 -> escalates to soup
+        #       soup  [0.98, 0.01, 0.01] -> mix(2:1) [0.6933, 0.27, 0.0367] -> u=0.5767;
+        #       with tau1=0.60 stops at soup!
+        # hard: karpo [0.45, 0.55] -> u=0.90 > 0.25 -> escalates to soup
+        #       soup  [0.52, 0.48] -> mix(2:1) [0.4733, 0.5267] -> u=0.9467 > 0.60 -> escalates to d3u
+        b_k = FixedBackend({"easy": [0.95, 0.03, 0.02], "mid": [0.55, 0.40, 0.05], "hard": [0.45, 0.55]})
+        b_s = FixedBackend({"easy": [0.10, 0.80, 0.10], "mid": [0.98, 0.01, 0.01], "hard": [0.52, 0.48]})
+        b_d = FixedBackend({"easy": [0.10, 0.10, 0.80], "mid": [0.10, 0.80, 0.10], "hard": [0.10, 0.90]})
+        gate = {
+            "enabled": True,
+            "per_field": True,
+            "uncertainty": "margin",
+            "stages": [
+                {"part": "karpo", "tau": 0.25},
+                {"part": "soup", "tau": 0.60},
+                {"part": "d3u"},
+            ],
+        }
+        ens = core.Ensemble([part("karpo", b_k, 2.0), part("soup", b_s, 1.0), part("d3u", b_d, 1.0)], gate=gate)
+        resp, prov = ens("s", qs)
+        self.assertEqual(b_k.seen_qids, [["easy", "mid", "hard"]])
+        self.assertEqual(b_s.seen_qids, [["mid", "hard"]])         # easy NOT re-encoded or run by soup
+        self.assertEqual(b_d.seen_qids, [["hard"]])                # ONLY hard escalated to d3u
+        self.assertEqual(prov["field_parts"], {"easy": ["karpo"], "mid": ["karpo", "soup"], "hard": ["karpo", "soup", "d3u"]})
+        self.assertEqual(prov["parts"]["soup"]["fields"], 2)
+        self.assertEqual(prov["parts"]["d3u"]["fields"], 1)
+        self.assertAlmostEqual(resp["answers"]["easy"]["probabilities"]["x"], 0.95, places=12)
+        self.assertAlmostEqual(resp["answers"]["mid"]["probabilities"]["x"], (2 * 0.55 + 1 * 0.98) / 3, places=12)
+        self.assertAlmostEqual(resp["answers"]["hard"]["noul"], (2 * 0.55 + 1 * 0.48 + 1 * 0.90) / 4, places=12)
+
+        # When all fields resolve by stage 1, stage 2 (d3u) is skipped with ZERO encodes and ZERO runs
+        b_k2 = FixedBackend({"easy": [0.95, 0.03, 0.02], "mid": [0.55, 0.40, 0.05]})
+        b_s2 = FixedBackend({"easy": [0.95, 0.03, 0.02], "mid": [0.98, 0.01, 0.01]})
+        b_d2 = FixedBackend({"easy": [0.10, 0.10, 0.80], "mid": [0.10, 0.80, 0.10]})
+        ens2 = core.Ensemble([part("karpo", b_k2, 1.0), part("soup", b_s2, 1.0), part("d3u", b_d2, 1.0)], gate=gate)
+        _, prov2 = ens2("s", {"easy": qs["easy"], "mid": qs["mid"]})
+        self.assertEqual(b_d2.encodes, 0)
+        self.assertEqual(b_d2.runs, [])
+        self.assertEqual(prov2["parts"]["d3u"]["status"], "skipped_by_gate")
+
+    def test_per_field_three_stage_tau_zero_equals_gate_off(self):
+        parts_off = [part("karpo", FakeBackend(seed=1), 1.0), part("soup", FakeBackend(seed=2), 1.0), part("d3u", FakeBackend(seed=3), 1.0)]
+        parts_on = [part("karpo", FakeBackend(seed=1), 1.0), part("soup", FakeBackend(seed=2), 1.0), part("d3u", FakeBackend(seed=3), 1.0)]
+        gate = {"enabled": True, "per_field": True, "stages": [{"part": "karpo", "tau": 0.0}, {"part": "soup", "tau": 0.0}, {"part": "d3u"}]}
+        off, _ = core.Ensemble(parts_off)("s", QS)
+        on, prov = core.Ensemble(parts_on, gate=gate)("s", QS)
+        self.assertEqual(off, on)
+        self.assertTrue(prov["gate"]["open"])
+
+    def test_cascade_unsupported_stage_fallthrough(self):
+        # >32k request: karpo and soup both refuse at plan time -> falls through to d3u
+        k = FakeBackend(seed=1, max_input_tokens=200)
+        s = FakeBackend(seed=2, max_input_tokens=200)
+        d = FakeBackend(seed=3, max_input_tokens=100_000)
+        gate = {"enabled": True, "per_field": True, "stages": [{"part": "karpo", "tau": 0.25}, {"part": "soup", "tau": 0.35}, {"part": "d3u"}]}
+        ens = core.Ensemble([part("karpo", k, 1.0), part("soup", s, 1.0), part("d3u", d, 1.0)], gate=gate)
+        state = "x" * 4000
+        resp, prov = ens(state, QS)
+        self.assertEqual(prov["coverage"], "partial")
+        self.assertEqual(prov["parts"]["karpo"]["status"], "unsupported")
+        self.assertEqual(prov["parts"]["soup"]["status"], "unsupported")
+        self.assertEqual(prov["parts"]["d3u"]["status"], "used")
+        self.assertEqual(k.runs + s.runs, [])
+        alone = solo(FakeBackend(seed=3, max_input_tokens=100_000), QS, state)
+        for key, val in alone["a"].items():
+            self.assertAlmostEqual(resp["answers"]["a"]["probabilities"][key], val, places=12)
+        # All stages refuse -> Unsupported with zero runs
+        with self.assertRaises(core.Unsupported):
+            ens("x" * 800_000, QS)
+        # Stage 0 succeeds, Stage 1 refuses on escalated field (2-stage) -> Stage 0 answer kept, partial coverage
+        k2 = FakeBackend(seed=1, max_input_tokens=100_000)
+        s2 = FakeBackend(seed=2, max_input_tokens=10)
+        ens2 = core.Ensemble([part("karpo", k2, 1.0), part("soup", s2, 1.0)],
+                             gate={"enabled": True, "per_field": True, "stages": [{"part": "karpo", "tau": 0.0}, {"part": "soup"}]})
+        resp2, prov2 = ens2("x" * 100, QS)
+        self.assertEqual(prov2["coverage"], "partial")
+        self.assertEqual(prov2["parts"]["soup"]["status"], "unsupported")
+        self.assertEqual(prov2["weights_used"], {"karpo": 1.0})
+        self.assertEqual(s2.runs, [])
 
 
 # ------------------------------------------------------------------------------------------------ TTA
@@ -577,7 +698,16 @@ class FakeRegistry:
 class TestConfigAndParts(unittest.TestCase):
     def test_shipped_configs_validate_and_pin_registry_revisions(self):
         from engine import registry
-        for name in ("reax14.json", "reax14-knowline.json", "reax14-copernicus.json"):
+        for name in (
+            "reax14.json",
+            "reax14-knowline.json",
+            "reax14-copernicus.json",
+            "reax14-release.json",
+            "reax15-perfield2-nv4-fp8.json",
+            "reax15-perfield2-dual-nv4.json",
+            "reax15-perfield3-nv4-fp8-d3u.json",
+            "reax15-perfield2-crossarch-nv4-d3u.json",
+        ):
             cfg = core.validate_config(json.loads((R14 / name).read_text()))
             for p in cfg["parts"]:
                 spec = registry.get(p["model"])
@@ -784,6 +914,20 @@ class TestServe(unittest.TestCase):
     def test_wrong_model_name(self):
         code, _ = self.post({"model": "reax13", "state": "s", "questions": QS})
         self.assertEqual(code, 422)
+
+    def test_public_provenance_per_field_exposes_only_metadata(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("reax14_serve_pf", R14 / "serve.py")
+        reax14_serve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reax14_serve)
+        gate = {"enabled": True, "per_field": True, "stages": [{"part": "karpo", "tau": 0.5}, {"part": "d3u"}]}
+        ens = core.Ensemble([part("karpo", FakeBackend(seed=1)), part("d3u", FakeBackend(seed=2))], gate=gate)
+        _, prov = ens("s", QS)
+        pub = reax14_serve.public_provenance(prov)
+        self.assertIn("gate", pub)
+        self.assertIn("field_parts", pub)
+        self.assertNotIn("part_probabilities", pub)
+        self.assertEqual(pub["parts"]["karpo"]["fields"], len(QS))
 
 
 if __name__ == "__main__":
