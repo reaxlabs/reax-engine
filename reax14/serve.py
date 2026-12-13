@@ -165,7 +165,7 @@ class EngineService:
 
 
 class ReaxHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+    daemon_threads = False
     allow_reuse_address = True
     request_queue_size = 64
 
@@ -176,6 +176,7 @@ class ReaxHTTPServer(ThreadingHTTPServer):
 
 
 class ReaxHandler(BaseHTTPRequestHandler):
+    timeout = 30
     server_version = "reax14-http/1"
     sys_version = ""
 

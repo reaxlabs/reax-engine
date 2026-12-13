@@ -80,10 +80,14 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
             from engine.serve import verify_weights
             verify_weights(str(d), str((HERE / p["manifest"]) if not Path(p["manifest"]).is_absolute() else p["manifest"]))
         opts = part_options(spec, p, bool(cfg.get("production_opts", True)))
+        cie_lazy_env = None
+        cie_lazy_val = None
         if spec.id in P.QWEN_NATIVE:
             # stream each tensor from disk into the (FP8) layout instead of loading the whole BF16 checkpoint to the GPU first
             # (the reference images' setting; same values): without it a 27B part cannot load next to a resident 31B part
+            cie_lazy_env = (os.environ.get("CIE_LAZY_LOAD"),)
             os.environ.setdefault("CIE_LAZY_LOAD", "1")
+            cie_lazy_val = os.environ.get("CIE_LAZY_LOAD", "")
         mlp_chunk_env = None
         if spec.id in P.QWEN_NATIVE and opts.get("mlp_chunk"):
             # memory only (hfdi-speed-20261125): pplx_engine's token-chunked MLP (PPLX_MLP_CHUNK) for packs above this many tokens;
@@ -101,6 +105,11 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
         try:
             backend = reg.build(spec.id, str(d), **opts)
         finally:
+            if cie_lazy_env is not None:
+                if cie_lazy_env[0] is None:
+                    os.environ.pop("CIE_LAZY_LOAD", None)
+                else:
+                    os.environ["CIE_LAZY_LOAD"] = cie_lazy_env[0]
             if mlp_chunk_env is not None:
                 if mlp_chunk_env[0] is None:
                     os.environ.pop("PPLX_MLP_CHUNK", None)
@@ -115,7 +124,7 @@ def build_parts(cfg: dict, model_root, registry=None, log=_print) -> list:
         fin = getattr(backend, "finalize", None)
         finalized = fin() if callable(fin) else {}     # e.g. CUDA-graph capture, only once weights are in their final precision
         cap = max_pack_tokens(spec.id, p)
-        info = {"registry_id": spec.id, **rev, "pack": p.get("pack", "serve"), "max_pack_tokens": cap, "cie_lazy_load": os.environ.get("CIE_LAZY_LOAD", "") if spec.id in P.QWEN_NATIVE else None, "dir": str(d), "options": _jsonable(opts), "precision": p["precision"],
+        info = {"registry_id": spec.id, **rev, "pack": p.get("pack", "serve"), "max_pack_tokens": cap, "cie_lazy_load": cie_lazy_val, "dir": str(d), "options": _jsonable(opts), "precision": p["precision"],
                 "precision_after_load": after, "finalize": finalized, "load_s": round(time.perf_counter() - t, 1),
                 "head_files": getattr(backend, "head_files", {})}
         log({"reax14_part_loaded": p["name"], **{k: v for k, v in info.items() if k != "head_files"}})
@@ -194,8 +203,10 @@ def build_ensemble(cfg: dict, model_root, registry=None, log=_print) -> Ensemble
         from concurrent.futures import ThreadPoolExecutor
         groups = stream_groups(cfg, parts)
         cuda_streams(parts, groups)
-        parallel = thread_parallel(ThreadPoolExecutor(len(groups) if groups else len(parts)))
+        par_pool = ThreadPoolExecutor(len(groups) if groups else len(parts))
+        parallel = thread_parallel(par_pool)
         parallel.stream_groups = groups
+        parallel._pool = par_pool
     ens = Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel)
     ens.plan_threads = bool(cfg.get("parallel_plan", False))
     return ens

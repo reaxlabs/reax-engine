@@ -66,6 +66,10 @@ class Nvfp4Linear(torch.nn.Module):
             raise ValueError(f"nvfp4: bad shapes packed {tuple(packed.shape)} scale {tuple(scale.shape)}")
         self.register_buffer("wq", packed.to(device).contiguous().view(torch.float4_e2m1fn_x2))
         self.register_buffer("ws", _fp4.to_blocked(scale.to(device).view(torch.float8_e4m3fn)).contiguous())
+        for name, scale in (("input", igs), ("weight", wgs)):
+            v = scale.float().reshape(())
+            if not bool((v > 0) & torch.isfinite(v) & torch.isfinite(v.reciprocal())):
+                raise ValueError(f"invalid {name} global scale")
         wg = (1.0 / wgs.float().reshape(())).to(device)            # engine/fp4.py convention: W = q * s * wg
         xg = (1.0 / igs.float().reshape(())).to(device)
         self.register_buffer("wg0", wg)

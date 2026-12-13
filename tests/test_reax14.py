@@ -707,6 +707,10 @@ class TestConfigAndParts(unittest.TestCase):
             "reax15-perfield2-dual-nv4.json",
             "reax15-perfield3-nv4-fp8-d3u.json",
             "reax15-perfield2-crossarch-nv4-d3u.json",
+            "reax15-pf3-30-55-calnv4.json",
+            "reax15-pf3-25-35-calnv4.json",
+            "reax15-pf2-s40-calnv4.json",
+            "reax15-pf2-s40-nv4mlp.json",
         ):
             cfg = core.validate_config(json.loads((R14 / name).read_text()))
             for p in cfg["parts"]:
@@ -928,6 +932,226 @@ class TestServe(unittest.TestCase):
         self.assertIn("field_parts", pub)
         self.assertNotIn("part_probabilities", pub)
         self.assertEqual(pub["parts"]["karpo"]["fields"], len(QS))
+
+
+class TestPretagHardening(unittest.TestCase):
+    def test_reax15_rc_configs_invariants_and_sha256sums(self):
+        import hashlib
+        for name in (
+            "reax15-pf3-30-55-calnv4.json",
+            "reax15-pf3-25-35-calnv4.json",
+            "reax15-pf2-s40-calnv4.json",
+            "reax15-pf2-s40-nv4mlp.json",
+        ):
+            cfg = core.validate_config(json.loads((R14 / name).read_text()))
+            self.assertTrue(cfg["allow_unverified_precision"])
+            self.assertTrue(cfg["gate"]["enabled"] and cfg["gate"]["per_field"])
+            self.assertTrue(cfg["gate"]["preserve_header"] and cfg["gate"]["share_plan"])
+            for p in cfg["parts"]:
+                if p["model"] == "d3-ultra":
+                    self.assertEqual(p["max_pack_tokens"], 24576)
+                    self.assertEqual(p["max_item_tokens"], 131072)
+                elif p["model"] == "karpo-decision-31b":
+                    self.assertFalse(p["opts"].get("nvfp4_gelu_fused", False))
+                    self.assertEqual(p["opts"].get("embed_host_group"), "karpo-group")
+                    self.assertEqual(p["opts"].get("graph_pool"), "karpo-group")
+                    self.assertEqual(p["opts"].get("graphs_max_tokens"), 2048)
+        # Frozen REAX 1.4 release config untouched
+        rel_sha = hashlib.sha256((R14 / "reax14-release.json").read_bytes()).hexdigest()
+        self.assertEqual(rel_sha, "6cc90fa166a647ed61805269c258bec3a91891a88945bef19c9e3ba6f70d2bf9")
+        # Every entry in reax14/SHA256SUMS matches disk
+        lines = [l.strip() for l in (R14 / "SHA256SUMS").read_text().splitlines() if l.strip()]
+        self.assertGreaterEqual(len(lines), 30)
+        for line in lines:
+            digest, fname = line.split("  ", 1)
+            self.assertEqual(hashlib.sha256((R14 / fname).read_bytes()).hexdigest(), digest, fname)
+
+    def test_e3_nvfp4_linear_rejects_invalid_global_scales(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch absent")
+        from unittest.mock import patch
+        stub = {} if "triton" in sys.modules else {"engine.fp4_triton": types.ModuleType("engine.fp4_triton")}
+        with patch.dict(sys.modules, stub):
+            from engine.nv4_ct import Nvfp4Linear
+            packed = torch.zeros((16, 16), dtype=torch.uint8)
+            scale = torch.ones((16, 2), dtype=torch.uint8)
+            ok_s = torch.tensor(1.0, dtype=torch.float32)
+            mod = Nvfp4Linear(packed, scale, ok_s, ok_s, "cpu")
+            self.assertTrue(bool(torch.isfinite(mod.wg0) and torch.isfinite(mod.xg0)))
+            bad_values = [0.0, -1.0, float("nan"), float("inf"), float("-inf"), 1e-45]
+            for bad in bad_values:
+                bv = torch.tensor(bad, dtype=torch.float32)
+                with self.assertRaisesRegex(ValueError, "invalid input global scale"):
+                    Nvfp4Linear(packed, scale, ok_s, bv, "cpu")
+                with self.assertRaisesRegex(ValueError, "invalid weight global scale"):
+                    Nvfp4Linear(packed, scale, bv, ok_s, "cpu")
+
+    def test_e1_host_embed_pool_weak_references(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch absent")
+        import gc
+        import weakref
+        from unittest.mock import patch
+        from engine import host_embed
+        from engine.backends import karpo_packed as kp
+
+        class FakeHostTable:
+            def __init__(self, weight, device):
+                self.table = weight.detach().clone()
+
+            def probe(self):
+                return {"path": "fake"}
+
+            def lookup(self, ids):
+                return self.table[ids]
+
+        self.assertIsInstance(kp._HOST_EMBED_POOLS, weakref.WeakValueDictionary)
+        with patch.object(host_embed, "HostTable", FakeHostTable), \
+             patch.object(torch.cuda, "memory_allocated", return_value=0), \
+             patch.object(torch.cuda, "empty_cache", return_value=None), \
+             patch.object(kp, "_HOST_EMBED_POOLS", weakref.WeakValueDictionary()):
+            def make_be(group, val):
+                be = kp.KarpoPackedBackend.__new__(kp.KarpoPackedBackend)
+                be._torch, be.device, be.embed_host_group = torch, "cpu", group
+                w = torch.full((8, 4), val, dtype=torch.bfloat16)
+                be.model = types.SimpleNamespace(embed_tokens=types.SimpleNamespace(weight=w))
+                be.packed = types.SimpleNamespace(embed=lambda idx, t=w: t[idx][None])
+                rec = be._move_embed_to_host()
+                return be, rec
+
+            b1, r1 = make_be("grp", 1.0)
+            b2, r2 = make_be("grp", 1.0)
+            self.assertFalse(r1["embed_host_shared"])
+            self.assertTrue(r2["embed_host_shared"])
+            self.assertIs(b1._host_w, b2._host_w)
+            tref = weakref.ref(b1._host_w)
+            del b1, b2
+            gc.collect()
+            self.assertIsNone(tref())
+
+    def test_e2_engine_close_detaches_ensemble_and_shuts_down_pools(self):
+        import gc
+        import weakref
+        from concurrent.futures import ThreadPoolExecutor
+
+        closed = []
+
+        class CloseBackend(FakeBackend):
+            def __init__(self, name, fail=False):
+                super().__init__(seed=1)
+                self._name, self._fail = name, fail
+
+            def close(self):
+                closed.append(self._name)
+                if self._fail:
+                    raise RuntimeError("boom")
+
+        b1, b2 = CloseBackend("a", fail=True), CloseBackend("b")
+        par_pool = ThreadPoolExecutor(max_workers=1)
+        par_fn = parts_mod.thread_parallel(par_pool)
+        par_fn._pool = par_pool
+        ens = core.Ensemble([part("a", b1), part("b", b2)], parallel=par_fn)
+        ens.plan_threads = True
+        eng = Reax14Engine(config=str(R14 / "reax14.json"), ensemble=ens)
+        eng("s", QS)
+        plan_threads = list(ens._pool._threads)
+        r_b1, r_b2 = weakref.ref(b1), weakref.ref(b2)
+        del b1, b2, ens, par_pool, par_fn
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            eng.close()
+        self.assertEqual(set(closed), {"a", "b"})
+        self.assertIsNone(eng.ensemble)
+        self.assertEqual(eng.runtime(), {"parts": [], "closed": True})
+        with self.assertRaisesRegex(RuntimeError, "engine closed"):
+            eng("s", QS)
+        gc.collect()
+        self.assertFalse(any(t.is_alive() for t in plan_threads))
+        self.assertIsNone(r_b1())
+        self.assertIsNone(r_b2())
+        eng.close()  # idempotent
+
+    def test_s1_http_server_drains_inflight_request_on_shutdown(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("reax14_serve_s1", R14 / "serve.py")
+        reax14_serve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reax14_serve)
+        self.assertFalse(reax14_serve.ReaxHTTPServer.daemon_threads)
+        self.assertEqual(reax14_serve.ReaxHandler.timeout, 30)
+
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        class SlowEngine:
+            def __call__(self, state, questions):
+                started.set()
+                release.wait(5)
+                try:
+                    return {"model": "reax14", "answers": {"q": {"type": "noul", "noul": 0.7}}}, {"coverage": "all", "parts": {}, "weights_used": {}}
+                finally:
+                    finished.set()
+
+        srv = reax14_serve.build_server(SlowEngine(), "127.0.0.1", 0)
+        port = srv.server_address[1]
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        replies = []
+
+        def do_req():
+            req = Request(
+                f"http://127.0.0.1:{port}/v1/systemone",
+                data=json.dumps({"state": "s", "questions": {"q": {"type": "noul", "instructions": "ok?"}}}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=10) as r:
+                replies.append(r.status)
+
+        t_cli = threading.Thread(target=do_req)
+        t_cli.start()
+        self.assertTrue(started.wait(3))
+        timer = threading.Timer(0.25, release.set)
+        timer.start()
+        try:
+            srv.shutdown()
+            srv.server_close()
+            drained = finished.is_set()
+        finally:
+            release.set()
+            timer.cancel()
+            t_cli.join(timeout=5)
+            t_srv.join(timeout=5)
+        self.assertTrue(drained)
+        self.assertEqual(replies, [200])
+
+    def test_cie_lazy_load_restored_after_build_parts(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        seen_during_build = []
+
+        class RecordingRegistry(FakeRegistry):
+            def build(self, mid, d, **opts):
+                seen_during_build.append((mid, os.environ.get("CIE_LAZY_LOAD")))
+                return super().build(mid, d, **opts)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CIE_LAZY_LOAD", None)
+            with tempfile.TemporaryDirectory() as d:
+                for sub in ("part-karpo", "part-d3u"):
+                    Path(d, sub).mkdir()
+                orig = parts_mod.P.after_load
+                parts_mod.P.after_load = lambda mid, precision, be: {}
+                try:
+                    ps = parts_mod.build_parts(base_config(), d, registry=RecordingRegistry(), log=lambda r: None)
+                finally:
+                    parts_mod.P.after_load = orig
+            self.assertEqual(seen_during_build, [("karpo-decision-31b", None), ("d3-ultra", "1")])
+            self.assertEqual(ps[1].info["cie_lazy_load"], "1")
+            self.assertNotIn("CIE_LAZY_LOAD", os.environ)
 
 
 if __name__ == "__main__":

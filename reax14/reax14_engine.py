@@ -7,6 +7,7 @@ as its registry backend does). Weights, gate and TTA come only from the config f
 config, the model root and warm-up rows."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import sys
 import threading
@@ -86,6 +87,8 @@ class Reax14Engine(Engine):
     def __call__(self, state, questions):
         check_request(questions, self.max_input_proxy_tokens, state)
         with self.lock:
+            if self.ensemble is None:
+                raise RuntimeError("engine closed")
             cuda = _cuda()
             if cuda:
                 cuda.reset_peak_memory_stats()
@@ -110,7 +113,10 @@ class Reax14Engine(Engine):
                     pass
 
     def runtime(self):
-        out = {"parts": [p.name for p in self.ensemble.parts]}
+        ens = self.ensemble
+        if ens is None:
+            return {"parts": [], "closed": True}
+        out = {"parts": [p.name for p in ens.parts]}
         try:
             import torch
             if torch.cuda.is_available():
@@ -121,7 +127,17 @@ class Reax14Engine(Engine):
         return out
 
     def close(self):
-        for p in getattr(self, "ensemble", None).parts if getattr(self, "ensemble", None) else []:
-            closer = getattr(p.backend, "close", None)
-            if callable(closer):
-                closer()
+        with self.lock, ExitStack() as cleanup:
+            ens, self.ensemble = self.ensemble, None
+            if ens is None:
+                return
+            for part in ens.parts:
+                closer = getattr(part.backend, "close", None)
+                if callable(closer):
+                    cleanup.callback(closer)
+            plan_pool = getattr(ens, "_pool", None)
+            if plan_pool is not None:
+                cleanup.callback(plan_pool.shutdown, wait=True, cancel_futures=True)
+            par_pool = getattr(getattr(ens, "parallel", None), "_pool", None)
+            if par_pool is not None:
+                cleanup.callback(par_pool.shutdown, wait=True, cancel_futures=True)

@@ -22,6 +22,7 @@ bench/hfdi_speed.py (argmax agreement, max |dp|), never assumed.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from weakref import WeakValueDictionary
 
 from .karpo_gemma import KarpoGemmaBackend
 
@@ -293,8 +294,9 @@ class KarpoPackedBackend(KarpoGemmaBackend):
             shared_hit = False
             saved_ram_bytes = 0
             pool_key = (self.embed_host_group, str(self.device)) if self.embed_host_group else None
-            if pool_key and pool_key in _HOST_EMBED_POOLS:
-                cand_table, cand_rec = _HOST_EMBED_POOLS[pool_key]
+            cand_table = _HOST_EMBED_POOLS.get(pool_key) if pool_key else None
+            if cand_table is not None:
+                cand_rec = cand_table.probe_record
                 w_cpu = w.detach().to("cpu")
                 if (w_cpu.shape == cand_table.table.shape and w_cpu.dtype == cand_table.table.dtype
                         and torch.equal(w_cpu.view(torch.int16) if w_cpu.dtype == torch.bfloat16 else w_cpu,
@@ -308,7 +310,8 @@ class KarpoPackedBackend(KarpoGemmaBackend):
                 self._host_w = HostTable(w, self.device)
                 table_rec = self._host_w.probe()
                 if pool_key:
-                    _HOST_EMBED_POOLS[pool_key] = (self._host_w, table_rec)
+                    self._host_w.probe_record = table_rec
+                    _HOST_EMBED_POOLS[pool_key] = self._host_w
             got = self._host_embed(probe)
             if ref.dtype != got.dtype or ref.shape != got.shape or not torch.equal(ref, got):
                 self._host_w = None
@@ -378,7 +381,7 @@ class KarpoPackedBackend(KarpoGemmaBackend):
 
 
 _GRAPH_POOLS: dict = {}
-_HOST_EMBED_POOLS: dict = {}
+_HOST_EMBED_POOLS: WeakValueDictionary = WeakValueDictionary()
 
 
 def _install_nvfp4_fused_hooks(packed, model, *, share_quant: bool = True, fuse_gelu: bool = False) -> dict:
