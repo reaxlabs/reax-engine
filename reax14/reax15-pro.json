@@ -82,7 +82,7 @@
     "tau": 0.0,
     "base": "k78"
   },
-  "fusion": "log_odds",
+  "fusion": "linear",
   "stream_groups": [
     [
       "k78",
@@ -93,5 +93,5 @@
     ]
   ],
   "max_input_proxy_tokens": 160000,
-  "_note": "REAX 1.5 Pro: the three REAX 1.5 parts, all three on every request, equal-weight log-odds fusion, no early exit. Run with PYTORCH_ALLOC_CONF=expandable_segments:True."
+  "_note": "REAX 1.5 Pro: the three REAX 1.5 parts, all three on every request, equal-weight linear averaging of probabilities, no early exit. Run with PYTORCH_ALLOC_CONF=expandable_segments:True."
 }

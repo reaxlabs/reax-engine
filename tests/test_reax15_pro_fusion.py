@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""CPU tests for the REAX 1.5 Pro log-odds fusion (no GPU, no weights)."""
+"""CPU tests for the REAX 1.5 Pro configs and the optional log-odds fusion (no GPU, no weights)."""
 import json
 import math
 import sys
@@ -38,10 +38,11 @@ class Fusion(unittest.TestCase):
         self.assertEqual(core.mix_dist(Q, {"p": D["p"]}, W, "log_odds"), core.mix_dist(Q, {"p": D["p"]}, W))
 
     def test_config(self):
-        cfg = json.loads((ROOT / "reax14/reax15-pro.json").read_text())
-        core.validate_config(cfg)
-        self.assertEqual(cfg["fusion"], "log_odds")
-        self.assertFalse(cfg["gate"]["enabled"])
+        for name, fusion in (("reax15-pro.json", "linear"), ("reax15-pro-logodds.json", "log_odds")):
+            cfg = json.loads((ROOT / "reax14" / name).read_text())
+            core.validate_config(cfg)
+            self.assertEqual(cfg["fusion"], fusion)
+            self.assertFalse(cfg["gate"]["enabled"])
         cfg["fusion"] = "nope"
         with self.assertRaises(core.ConfigError):
             core.validate_config(cfg)
