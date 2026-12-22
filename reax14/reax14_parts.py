@@ -207,6 +207,7 @@ def build_ensemble(cfg: dict, model_root, registry=None, log=_print) -> Ensemble
         parallel = thread_parallel(par_pool)
         parallel.stream_groups = groups
         parallel._pool = par_pool
-    ens = Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel)
+    ens = Ensemble(parts, gate=cfg.get("gate"), model_name="reax14", parallel=parallel,
+                   fusion=cfg.get("fusion", "linear"))
     ens.plan_threads = bool(cfg.get("parallel_plan", False))
     return ens

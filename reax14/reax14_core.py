@@ -30,6 +30,7 @@ Options (all from config, defaults off):
         With per_field=true only questions whose current mixed distribution has uncertainty > tau are planned and run
         on the next stage; an unsupported stage (ValueError at plan time, e.g. >32k) passes its active questions to the
         next stage without truncating. "margin" uncertainty = 1 - (p_1 - p_2) (for binary/noul equals 1 - |2p - 1|).
+  fusion  "linear" (default, arithmetic mean of probabilities) or "log_odds" (weighted mean of log-probabilities, renormalized).
   tta   per part: a second read of the request with every choice question's options in reversed order, mapped back by
         option key and averaged (equal weight) with the first read. noul and score keep their order (their option
         order carries meaning); in multi-question layouts they are read in both requests and averaged too.
@@ -317,24 +318,35 @@ def _as_list(p):
 
 # ------------------------------------------------------------------------------------------------ mixing
 UNCERTAINTY_METRICS = ("max", "margin")
+FUSIONS = ("linear", "log_odds")
+LOG_FLOOR = 1e-6         # log_odds fusion: probabilities are floored here so one part's hard zero cannot veto an option
 
 
-def mix_dist(question: dict, dists_for_q: dict, weights: dict) -> dict:
-    """Weighted mean distribution for one question over the parts in dists_for_q (weights renormalized)."""
+def mix_dist(question: dict, dists_for_q: dict, weights: dict, fusion: str = "linear") -> dict:
+    """Weighted mean distribution for one question over the parts in dists_for_q (weights renormalized).
+    'linear':   arithmetic mean of the probabilities.
+    'log_odds': softmax of the mean log-probabilities (for binary/noul: the mean of the parts' log-odds)."""
     keys = canonical_keys(question)
     if len(dists_for_q) == 1:
         only = next(iter(dists_for_q.values()))
         s = math.fsum(only[k] for k in keys)
         return {k: only[k] / s for k in keys}
     total_w = math.fsum(weights[n] for n in dists_for_q)
+    if fusion == "log_odds":
+        logs = {k: math.fsum(weights[n] * math.log(max(LOG_FLOOR, dists_for_q[n][k])) for n in dists_for_q) / total_w
+                for k in keys}
+        top = max(logs.values())
+        e = {k: math.exp(v - top) for k, v in logs.items()}
+        s = math.fsum(e.values())
+        return {k: v / s for k, v in e.items()}
     p = {k: math.fsum(weights[n] * dists_for_q[n][k] for n in dists_for_q) / total_w for k in keys}
     s = math.fsum(p.values())
     return {k: v / s for k, v in p.items()}
 
 
-def mix(questions: dict, dists: dict, weights: dict) -> dict:
+def mix(questions: dict, dists: dict, weights: dict, fusion: str = "linear") -> dict:
     """Per-option weighted mean of the parts' distributions; weights renormalized over the parts given."""
-    return {qid: answer_of(q, mix_dist(q, {n: dists[n][qid] for n in dists}, weights))
+    return {qid: answer_of(q, mix_dist(q, {n: dists[n][qid] for n in dists}, weights, fusion))
             for qid, q in questions.items()}
 
 
@@ -418,7 +430,10 @@ def _parse_gate(gate: dict | None, names: list) -> dict:
 
 # ------------------------------------------------------------------------------------------------ ensemble
 class Ensemble:
-    def __init__(self, parts: list, gate: dict | None = None, model_name: str = "reax14", parallel: Callable | None = None):
+    def __init__(self, parts: list, gate: dict | None = None, model_name: str = "reax14", parallel: Callable | None = None,
+                 fusion: str = "linear"):
+        if fusion not in FUSIONS:
+            raise ConfigError(f"fusion must be one of {FUSIONS}")
         if not parts:
             raise ConfigError("at least one part")
         names = [p.name for p in parts]
@@ -427,6 +442,7 @@ class Ensemble:
         for p in parts:
             if not isinstance(p.weight, (int, float)) or isinstance(p.weight, bool) or not math.isfinite(p.weight) or p.weight <= 0:
                 raise ConfigError(f"part {p.name}: weight must be a positive number from the config")
+        self.fusion = fusion
         self.parts = list(parts)
         self.by_name = {p.name: p for p in parts}
         self.gate = dict(gate or {})
@@ -450,6 +466,8 @@ class Ensemble:
         """-> (response {"model", "answers"}, provenance). Raises Unsupported if no part supports the request."""
         t0 = time.perf_counter()
         prov = {"parts": {}, "weights_config": self.weights}
+        if self.fusion != "linear":
+            prov["fusion"] = self.fusion
         if self._gate["enabled"]:
             return self._call_gated(state, questions, t0, prov)
         plans = {}
@@ -498,7 +516,7 @@ class Ensemble:
         used_w = {n: self.weights[n] for n in dists}
         s = math.fsum(used_w.values())
         prov["weights_used"] = {n: w / s for n, w in used_w.items()}
-        answers = mix(questions, dists, self.weights)
+        answers = mix(questions, dists, self.weights, self.fusion)
         timings["total_ms"] = 1000 * (time.perf_counter() - t0)
         prov["timings_ms"] = timings
         prov["part_probabilities"] = dists
@@ -603,7 +621,7 @@ class Ensemble:
                     accum[qid][pname] = dist
 
             if tau_next is not None:
-                cur_u = {qid: question_uncertainty(mix_dist(questions[qid], accum[qid], self.weights), metric)
+                cur_u = {qid: question_uncertainty(mix_dist(questions[qid], accum[qid], self.weights, self.fusion), metric)
                          for qid in active_qids}
                 max_u = max(cur_u.values())
                 if per_field:
@@ -640,7 +658,7 @@ class Ensemble:
         used_w = {n: self.weights[n] for n in part_dists}
         s = math.fsum(used_w.values())
         prov["weights_used"] = {n: w / s for n, w in used_w.items()}
-        answers = {qid: answer_of(q, mix_dist(q, accum[qid], self.weights)) for qid, q in questions.items()}
+        answers = {qid: answer_of(q, mix_dist(q, accum[qid], self.weights, self.fusion)) for qid, q in questions.items()}
         timings["encode_ms"] = 1000 * encode_s
         timings["total_ms"] = 1000 * (time.perf_counter() - t0)
         prov["timings_ms"] = timings
@@ -709,6 +727,8 @@ def validate_config(cfg: dict) -> dict:
         mi = p.get("max_item_tokens", 0)
         if not isinstance(mi, int) or isinstance(mi, bool) or mi < 0 or (mi and (not m or mi < m)):
             raise ConfigError(f"part {p['name']}: max_item_tokens must be 0 or an integer >= max_pack_tokens")
+    if cfg.get("fusion", "linear") not in FUSIONS:
+        raise ConfigError(f"fusion must be one of {FUSIONS}")
     _parse_gate(cfg.get("gate", {"enabled": False}), names)
     if int(cfg.get("max_input_proxy_tokens", 1)) <= 0:
         raise ConfigError("max_input_proxy_tokens must be positive")

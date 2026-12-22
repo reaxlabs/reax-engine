@@ -79,7 +79,9 @@ class Reax14Engine(Engine):
         self.ensemble = ensemble
         self.provenance = {"mode": "reax14", "config_file": str(self.config_path), "config": self.config,
                            "parts": {p.name: p.info for p in ensemble.parts},
-                           "mix": "sum_i w_i * p_i(option) / sum_i w_i over the parts used, w from config only; normalize roundoff",
+                           "mix": ("softmax over options of sum_i w_i * ln(max(1e-6, p_i(option))) / sum_i w_i over the parts used, w from config only"
+                                   if self.config.get("fusion", "linear") == "log_odds" else
+                                   "sum_i w_i * p_i(option) / sum_i w_i over the parts used, w from config only; normalize roundoff"),
                            "coverage": "a part refusing a request (ValueError at encode: too long / unsupported) leaves the others "
                                        "to answer alone; refused only if no part supports it; never truncated",
                            "kit_revision": KIT_REVISION}
